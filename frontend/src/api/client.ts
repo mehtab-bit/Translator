@@ -1,0 +1,133 @@
+export interface Book {
+  id: number;
+  title_src: string;
+  title_en: string | null;
+  author_src: string | null;
+  author_en: string | null;
+  source_lang: "zh" | "ja";
+  genre_preset: "zh_cultivation" | "zh_general" | "ja_ln" | "ja_general";
+  honorifics_mode: "keep" | "localize" | "drop";
+  status: "queued" | "running" | "paused" | "completed" | "error";
+  total_chapters: number;
+  total_paras: number;
+  done_paras: number;
+  progress_pct: number;
+  qa_flagged_count: number;
+  error_count: number;
+  glossary_count: number;
+  settings: {
+    model_name?: string;
+    polish_enabled?: boolean;
+    critic_enabled?: boolean;
+    consistency_enabled?: boolean;
+    max_batch_src_tokens?: number;
+    max_batch_paras?: number;
+  };
+}
+
+export interface GpuStats {
+  available: boolean;
+  name?: string;
+  vram_used_mb?: number;
+  vram_total_mb?: number;
+  temp_c?: number;
+  util_pct?: number;
+}
+
+export interface SystemStatus {
+  project_root: string;
+  disk_free_gb: number;
+  gpu: GpuStats;
+  llama_binary_present: boolean;
+  llama_running: boolean;
+  llama_healthy: boolean;
+  active_model: string | null;
+  runtime_config: {
+    ctx_size: number;
+    cache_type_k: string;
+    cache_type_v: string;
+    external_base_url: string | null;
+  };
+  local_models: Array<{
+    name: string;
+    path: string;
+    size_mb: number;
+    active: boolean;
+  }>;
+  curated_models: Array<{
+    id: string;
+    label: string;
+    repo_id: string;
+    quant_hint: string;
+    recommended_for: string;
+    approx_gb: number;
+  }>;
+  download_state: {
+    active: boolean;
+    model_id: string;
+    filename: string;
+    downloaded_mb: number;
+    total_mb: number;
+    speed_mbps?: number;
+    percent: number;
+    status: string;
+    error: string | null;
+  };
+  worker_busy: boolean;
+  worker_pausing?: boolean;
+  active_book_id: number | null;
+  last_error?: string | null;
+  schema_version: number;
+}
+
+export interface GlossaryTerm {
+  id: number;
+  book_id: number;
+  src_term: string;
+  reading: string | null;
+  en_term: string;
+  category: string;
+  gender_pronoun: string | null;
+  notes: string;
+  locked: number;
+  occurrences: number;
+}
+
+export interface ChapterItem {
+  id: number;
+  book_id: number;
+  chapter_index: number;
+  title_src: string | null;
+  title_en: string | null;
+  status: string;
+  total_paras: number;
+  done_paras: number;
+  flagged_paras: number;
+}
+
+export interface ParagraphItem {
+  id: number;
+  para_index: number;
+  src_text: string;
+  trans_text: string | null;
+  polish_text: string | null;
+  manual_override: string | null;
+  effective_en: string | null;
+  status: string;
+  qa_flags: string[];
+}
+
+export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try {
+      const data = await res.json();
+      msg = data.detail || msg;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  return res.json() as Promise<T>;
+}

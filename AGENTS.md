@@ -1,0 +1,59 @@
+# AGENTS.md
+
+Windows-only local EPUB translator: FastAPI backend + React/TS frontend, ZH/JA novels → English via a local `llama-server.exe`. One book translates at a time; long unattended runs (days) are the design target.
+
+## Commands
+
+Run from the repo root in PowerShell. Setup needs `uv` and Node/npm on `PATH`.
+
+```powershell
+.\setup.ps1                                  # one-time: .venv, deps, llama.cpp CUDA binary, frontend build
+.\start.ps1                                  # FastAPI on :8000; llama-server starts on :8081 on demand
+.\start.ps1 -Port 9000 -NoBrowser            # alternatives
+.\.venv\Scripts\python.exe -m pytest backend\tests -v
+.\.venv\Scripts\python.exe -m pytest backend\tests\test_api.py::test_api_upload_glossary_reader_export -v
+npm --prefix frontend run build              # tsc -b && vite build -> frontend/dist
+npm --prefix frontend run dev                # Vite dev server, proxies /api to 127.0.0.1:8000
+.\.venv\Scripts\python.exe scripts\benchmark.py "book.epub" --chapters 1   # real-model run; scratch DB under data\bench
+.\.venv\Scripts\python.exe scripts\trim_epub.py "book.epub" --chapters 3 --out data\bench\book_3ch.epub
+```
+
+- No lint/format script. The only typecheck is `tsc -b` inside `npm run build`.
+- `pytest` settings live in `backend/pyproject.toml` (`testpaths=tests`, `asyncio_mode=auto`, so async tests need no decorator). Tests mock the LLM — no GPU, model, or server needed, and they finish in seconds.
+
+## Repo state
+
+- Git repo on `master` with **no commits and no `.gitignore`**. Never `git add -A`: `data/` (DB, backups, logs), `models/` (~7 GB GGUF), `bin/llama/`, `.venv/`, `.cache/`, `exports/`, and the ~10 MB source EPUB at the root are all untracked. Write ignores first.
+- No README. `PRD.md` describes intent but is stale (Tailwind is not installed; there is no URL routing).
+
+## Structure
+
+- `backend/app/main.py` — FastAPI app + lifespan (logging, backup, crash recovery, auto-resume, shutdown). Serves `frontend/dist` via a catch-all; UI edits at `:8000` need `npm run build`.
+- `backend/app/deps.py` — module-level `app_state` singleton: DB, `LlamaServerManager`, `EventBus`, model downloader, single `TranslationWorker`.
+- `backend/app/api/*` — routers `books`, `jobs`, `glossary`, `reader`, `system`.
+- `backend/app/translator/pipeline.py` — worker loop: batch translate → deterministic QA → repair → LLM critic → chapter consistency; retries, resume, completion.
+- `backend/app/translator/consistency.py` — safe name/term variant fixes (`from`/`to` must normalize to the same key, so meaning cannot change).
+- `backend/app/translator/scout.py` — glossary entity discovery; ranges wider than 12 chapters are sampled evenly, not just the opening.
+- `backend/app/db.py` — schema + queries; DB at `data/translator.db` (WAL, FTS5). `Database.backup()` writes `data/backups/`.
+- `backend/app/logging_setup.py` — rotating file log at `data/logs/app.log`.
+- `frontend/src/App.tsx` — 4-tab SPA (Library/Monitor/Glossary/Reader), no router; hand-written CSS variables in `src/index.css`. Backend response fields must be mirrored in `src/api/client.ts`.
+- `scripts/benchmark.py` / `scripts/trim_epub.py` — isolated real-model test harness; `--fresh` deletes the scratch DB, omit it to resume.
+
+## Gotchas
+
+- Python imports are top-level `app.*`; uvicorn must start from `backend/` (`start.ps1` does `Set-Location backend`). `uvicorn app.main:app` from the root fails.
+- Python is pinned `>=3.12,<3.14`; always use `.venv`.
+- Everything must stay on `D:`. `setup.ps1`/`start.ps1` redirect `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`, `PIP_CACHE_DIR`, `npm_config_cache`, `HF_HOME`, `TEMP`, `TMP` into `.cache/`. Don't run installs that bypass these.
+- No migrations: schema is `CREATE TABLE IF NOT EXISTS` only. Editing `SCHEMA_SQL` will not update an existing `data/translator.db`. Treat schema changes as destructive; ask first.
+- Effective paragraph text always resolves `manual_override > polish_text > trans_text` (`Database.effective_translation`); the FTS triggers mirror exactly that order. Preserve it in every query and write.
+- Only one book and one `llama-server` subprocess at a time. A leftover `llama-server` holds ~5 GB VRAM and port 8081 — kill it (and the python process) to free the GPU.
+- `POST /api/jobs/pause` only requests a pause and returns immediately; the worker stops after the current batch. Shutdown cancels the worker after 15s and leaves the book `running` so it auto-resumes next start.
+- On startup, books stuck in `running` are reset to `paused`, then the **first** such book is auto-resumed when a GGUF model or `external_base_url` exists (`AUTO_RESUME_ACTIVE_BOOK`).
+- A batch where every paragraph fails is retried with backoff instead of poisoning rows; after `MAX_CONSECUTIVE_BATCH_FAILURES` the book goes `error`. Individually failed paragraphs are requeued up to `MAX_PARAGRAPH_RETRIES`, then left `error` and reported at completion.
+- `llama-server` is re-checked between batches and restarted if it died; startup falls back through ctx 8192 → 4096 → 3072. `active_ctx_size` is what actually loaded and drives prompt budgeting; runtime LLM settings are in-memory and reset on restart.
+- Per-book quality toggles live in `books.settings_json`: `critic_enabled` (batch review vs source, default on), `consistency_enabled` (chapter name/term pass + book title pass, default on), `polish_enabled` (separate second pass, default off). Rough runtime cost: +40% / +10% / +20%. The critic only accepts a fix that passes deterministic QA.
+- Consistency replacements are deliberately narrow: whole-word variants that normalize to the same `[a-z0-9]` key and contain a capital letter. Manual overrides are never rewritten.
+- `qa_flagged` counts toward progress but is an untranslated-quality flag; `error` is a missing translation and does not count.
+- Resume relies on `paragraphs.status='pending'`, not chapter pointers; each batch is committed before advancing.
+- `data/bench/sancun_1ch.db` is a partially translated real-model scratch run (Qwen3-4B), not the library — don't confuse it with `data/translator.db`.
+- Measured baseline on the 6 GB RTX 3050: Qwen3-4B-Instruct-2507-Q4_K_M at 8192 ctx ≈ 35 tok/s, ~4 s/paragraph with critic + consistency on (~130 h for 1455 chapters).

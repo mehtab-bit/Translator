@@ -1,0 +1,28 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+backend/*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Node / frontend build artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+
+# Local runtime state (never commit)
+.cache/
+data/
+exports/
+models/
+bin/
+
+# Source books and downloads
+*.epub
+*.opdownload
+
+# OS noise
+Thumbs.db
+.DS_Store
+desktop.ini
