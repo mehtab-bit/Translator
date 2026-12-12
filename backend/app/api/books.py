@@ -14,6 +14,7 @@ from app.config import EXPORTS_DIR, UPLOADS_DIR
 from app.deps import app_state
 from app.epub.exporter import export_book_epub
 from app.epub.parser import ingest_epub_to_db
+from app.model_profiles import ProfileError, get_profile
 
 router = APIRouter(prefix="/api/books", tags=["books"])
 
@@ -24,6 +25,7 @@ class BookPatchRequest(BaseModel):
     genre_preset: str | None = None
     honorifics_mode: str | None = None
     model_name: str | None = None
+    profile: str | None = None
     polish_enabled: bool | None = None
     critic_enabled: bool | None = None
     consistency_enabled: bool | None = None
@@ -115,6 +117,20 @@ def update_book(book_id: int, body: BookPatchRequest) -> dict[str, Any]:
         settings = app_state.db.parse_json_field(row["settings_json"], {})
         if body.model_name is not None:
             settings["model_name"] = body.model_name
+        if body.profile is not None:
+            if body.profile == "":
+                settings.pop("profile", None)
+            else:
+                try:
+                    profile = get_profile(body.profile)
+                except ProfileError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                if "translate" not in profile.roles:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Profile {profile.name!r} cannot be used for translation",
+                    )
+                settings["profile"] = body.profile
         if body.polish_enabled is not None:
             settings["polish_enabled"] = body.polish_enabled
         if body.critic_enabled is not None:

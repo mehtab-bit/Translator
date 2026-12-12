@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   Download,
@@ -8,7 +8,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { apiFetch, Book, SystemStatus } from "../api/client";
+import { apiFetch, Book, ModelProfile, SystemStatus } from "../api/client";
 
 interface Props {
   books: Book[];
@@ -37,6 +37,13 @@ export const LibraryPage: React.FC<Props> = ({
   const [busyId, setBusyId] = useState<number | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [confirmDeleteModel, setConfirmDeleteModel] = useState<string | null>(null);
+  const [profiles, setProfiles] = useState<ModelProfile[]>([]);
+
+  useEffect(() => {
+    apiFetch<ModelProfile[]>("/api/profiles")
+      .then(setProfiles)
+      .catch(() => {});
+  }, []);
 
   const handleUpload = async (file: File) => {
     setUploading(true);
@@ -376,11 +383,26 @@ export const LibraryPage: React.FC<Props> = ({
 
                   <div className="row-flex">
                     <select
+                      value={b.settings.profile || ""}
+                      onChange={(e) => handlePatchBook(b.id, { profile: e.target.value })}
+                      title="Model profile (language, model, context ladder)"
+                    >
+                      <option value="">
+                        Auto profile ({b.source_lang === "zh" ? "Chinese" : "Japanese"})
+                      </option>
+                      {profiles.map((p) => (
+                        <option key={p.name} value={p.name}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+
+                    <select
                       value={b.settings.model_name || ""}
                       onChange={(e) =>
                         handlePatchBook(b.id, { model_name: e.target.value || null })
                       }
-                      title="Model for this book"
+                      title="Explicit model override (takes a back seat to a profile)"
                     >
                       <option value="">Auto model</option>
                       {system?.local_models.map((m) => (

@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api import books, glossary, jobs, reader, system
+from app.api import books, glossary, jobs, profiles, reader, system
 from app.config import AUTO_RESUME_ACTIVE_BOOK, FRONTEND_DIST_DIR, ensure_local_dirs
 from app.deps import app_state
 from app.logging_setup import configure_logging
@@ -76,6 +76,7 @@ app.include_router(jobs.router)
 app.include_router(glossary.router)
 app.include_router(reader.router)
 app.include_router(system.router)
+app.include_router(profiles.router)
 
 assets_dir = FRONTEND_DIST_DIR / "assets"
 if assets_dir.exists():

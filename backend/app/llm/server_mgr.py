@@ -5,7 +5,7 @@ import logging
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 import httpx
 
 from app.config import LLAMA_SERVER_EXE, MODELS_DIR, LlamaRuntimeConfig
@@ -62,13 +62,23 @@ class LlamaServerManager:
         except Exception:
             return False
 
-    async def start(self, model_name_or_path: str | Path, ctx_size: int | None = None) -> None:
+    async def start(
+        self,
+        model_name_or_path: str | Path,
+        ctx_size: int | None = None,
+        ctx_ladder: Sequence[int] | None = None,
+    ) -> None:
         if ctx_size is not None:
             self.config.ctx_size = ctx_size
         async with self._start_lock:
-            await self._start_with_fallback_unlocked(model_name_or_path, ctx_size)
+            await self._start_with_fallback_unlocked(model_name_or_path, ctx_size, ctx_ladder)
 
-    async def ensure_running(self, model_name_or_path: str | Path) -> None:
+    async def ensure_running(
+        self,
+        model_name_or_path: str | Path,
+        ctx_size: int | None = None,
+        ctx_ladder: Sequence[int] | None = None,
+    ) -> None:
         """Restart a dead/unhealthy local server before a long-running batch."""
         if self.config.external_base_url:
             return
@@ -86,19 +96,28 @@ class LlamaServerManager:
             if self.is_running():
                 logger.warning("llama-server is unhealthy or using another model; restarting")
                 await self.stop()
-            await self._start_with_fallback_unlocked(model_path, None)
+            await self._start_with_fallback_unlocked(model_path, ctx_size, ctx_ladder)
 
-    async def restart(self, model_name_or_path: str | Path, ctx_size: int | None = None) -> None:
+    async def restart(
+        self,
+        model_name_or_path: str | Path,
+        ctx_size: int | None = None,
+        ctx_ladder: Sequence[int] | None = None,
+    ) -> None:
         await self.stop()
-        await self.start(model_name_or_path, ctx_size)
+        await self.start(model_name_or_path, ctx_size, ctx_ladder)
 
     async def _start_with_fallback_unlocked(
-        self, model_name_or_path: str | Path, ctx_size: int | None
+        self,
+        model_name_or_path: str | Path,
+        ctx_size: int | None,
+        ctx_ladder: Sequence[int] | None = None,
     ) -> None:
         """Try the requested context, then smaller contexts if the GPU cannot fit it."""
         requested = ctx_size if ctx_size is not None else self.config.ctx_size
         candidates = [requested]
-        for candidate in (8192, 4096, 3072):
+        ladder = list(ctx_ladder) if ctx_ladder else [8192, 4096, 3072]
+        for candidate in ladder:
             if candidate < requested and candidate not in candidates:
                 candidates.append(candidate)
 

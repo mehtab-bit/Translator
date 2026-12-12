@@ -17,12 +17,26 @@ export interface Book {
   glossary_count: number;
   settings: {
     model_name?: string;
+    profile?: string;
     polish_enabled?: boolean;
     critic_enabled?: boolean;
     consistency_enabled?: boolean;
     max_batch_src_tokens?: number;
     max_batch_paras?: number;
   };
+}
+
+export interface ModelProfile {
+  name: string;
+  label: string;
+  source_lang: "zh" | "ja" | "any";
+  model_file: string;
+  ctx_ladder: number[];
+  n_gpu_layers: number;
+  temperature: number;
+  retry_temperatures: number[];
+  max_output_tokens: number | null;
+  roles: string[];
 }
 
 export interface GpuStats {

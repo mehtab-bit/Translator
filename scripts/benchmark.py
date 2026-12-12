@@ -1,4 +1,4 @@
-"""Headless real-model benchmark for the translation pipeline.
+r"""Headless real-model benchmark for the translation pipeline.
 
 Runs the *actual* worker (pipeline.py) against a trimmed EPUB with a real
 llama-server, and reports wall time, tokens/sec, VRAM, QA flags, and samples.
@@ -162,6 +162,13 @@ def _print_report(db: Database, book_id: int, wall: float, samples: list[dict[st
 
 async def run(args: argparse.Namespace) -> None:
     ensure_local_dirs()
+    if args.profile:
+        from app.model_profiles import get_profile
+
+        profile = get_profile(args.profile)
+        args.model = profile.model_file or args.model
+        args.ctx = profile.ctx_ladder[0]
+        print(f"profile {profile.name}: {profile.label} -> {args.model} @ {args.ctx}", flush=True)
     bench_dir = ROOT / "data" / "bench"
     bench_dir.mkdir(parents=True, exist_ok=True)
 
@@ -263,6 +270,7 @@ def main() -> None:
     ap.add_argument("--chapters", type=int, default=3)
     ap.add_argument("--slug", default="bench")
     ap.add_argument("--model", default="Qwen3-4B-Instruct-2507-Q4_K_M.gguf")
+    ap.add_argument("--profile", default="", help="model profile name (overrides --model/--ctx)")
     ap.add_argument("--ctx", type=int, default=8192)
     ap.add_argument("--genre", default="zh_cultivation")
     ap.add_argument("--fresh", action="store_true", help="delete the scratch DB first")

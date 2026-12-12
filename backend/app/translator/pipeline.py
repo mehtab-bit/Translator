@@ -21,6 +21,7 @@ from app.llm.client import (
     LocalLLMClient,
 )
 from app.llm.server_mgr import LlamaServerManager
+from app.model_profiles import ModelProfile, resolve_profile
 from app.translator.consistency import (
     apply_replacements_to_db,
     is_valid_title,
@@ -151,8 +152,22 @@ class TranslationWorker:
                 except asyncio.CancelledError:
                     pass
 
-    def _model_name(self, book: dict[str, Any]) -> str:
+    def _profile_for(self, book: dict[str, Any], role: str = "translate") -> ModelProfile | None:
         settings = self.db.parse_json_field(book["settings_json"], {})
+        # An explicit model choice is the legacy way of pinning a model; do not
+        # let the implicit language default silently override it.
+        return resolve_profile(
+            settings,
+            book["source_lang"],
+            role,
+            use_language_default=not bool(settings.get("model_name")),
+        )
+
+    def _model_name(self, book: dict[str, Any], role: str = "translate") -> str:
+        settings = self.db.parse_json_field(book["settings_json"], {})
+        profile = self._profile_for(book, role)
+        if profile is not None and profile.model_file:
+            return profile.model_file
         model_name = settings.get("model_name")
         if not model_name:
             local_models = self.server_mgr.list_local_models()
@@ -161,9 +176,20 @@ class TranslationWorker:
             model_name = local_models[0]["name"]
         return str(model_name)
 
+    def _temperature_ladder(self, book: dict[str, Any]) -> list[float]:
+        profile = self._profile_for(book)
+        if profile is None:
+            return [0.3, 0.15, 0.05]
+        return [profile.temperature, *profile.retry_temperatures]
+
     async def _ensure_llm(self, book: dict[str, Any]) -> LocalLLMClient:
         if not self.server_mgr.config.external_base_url:
-            await self.server_mgr.ensure_running(self._model_name(book))
+            profile = self._profile_for(book)
+            await self.server_mgr.ensure_running(
+                self._model_name(book),
+                ctx_size=profile.ctx_ladder[0] if profile else None,
+                ctx_ladder=profile.ctx_ladder if profile else None,
+            )
         return LocalLLMClient(
             base_url=self.server_mgr.base_url,
             use_prompt_cache=not bool(self.server_mgr.config.external_base_url),
@@ -172,7 +198,12 @@ class TranslationWorker:
     async def _ensure_server(self, book: dict[str, Any]) -> None:
         """Re-check the local server between batches so a crash does not poison the book."""
         if not self.server_mgr.config.external_base_url:
-            await self.server_mgr.ensure_running(self._model_name(book))
+            profile = self._profile_for(book)
+            await self.server_mgr.ensure_running(
+                self._model_name(book),
+                ctx_size=profile.ctx_ladder[0] if profile else None,
+                ctx_ladder=profile.ctx_ladder if profile else None,
+            )
 
     def _match_glossary(self, book_id: int, batch_texts: list[str], limit: int = 35) -> list[dict[str, Any]]:
         combined = "\n".join(batch_texts)
@@ -252,7 +283,7 @@ class TranslationWorker:
             chapter_title_src=chapter["title_en"] or chapter["title_src"],
         )
 
-        temps = [0.3, 0.15, 0.05]
+        temps = self._temperature_ladder(book)
         best_map: dict[int, str] = {}
         best_flags: dict[int, list[str]] = {}
         total_tps = 0.0
@@ -661,6 +692,9 @@ class TranslationWorker:
                     prev_limit = min(prev_limit, 6 if ctx_size >= 6000 else 3)
                     src_budget = max_src_tokens if ctx_size >= 6000 else min(max_src_tokens, 500)
                     max_output_tokens = max(700, min(3200, ctx_size - 2500))
+                    profile = self._profile_for(book)
+                    if profile is not None and profile.max_output_tokens:
+                        max_output_tokens = min(max_output_tokens, profile.max_output_tokens)
                     glossary_limit = 60 if ctx_size >= 6000 else 35
 
                     # Next pending paragraph determines current chapter
