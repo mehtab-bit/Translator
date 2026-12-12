@@ -2,13 +2,14 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   Download,
+  Files,
   Pause,
   Play,
   RefreshCw,
   Trash2,
   Upload,
 } from "lucide-react";
-import { apiFetch, Book, ModelProfile, SystemStatus } from "../api/client";
+import { apiFetch, Book, ExportReadiness, ExportSnapshot, ModelProfile, SystemStatus } from "../api/client";
 
 interface Props {
   books: Book[];
@@ -44,6 +45,101 @@ export const LibraryPage: React.FC<Props> = ({
       .then(setProfiles)
       .catch(() => {});
   }, []);
+
+  // Range-export panel: one book at a time.
+  const [snapshotBookId, setSnapshotBookId] = useState<number | null>(null);
+  const [rangeFrom, setRangeFrom] = useState(1);
+  const [rangeTo, setRangeTo] = useState(1);
+  const [readiness, setReadiness] = useState<ExportReadiness | null>(null);
+  const [readinessError, setReadinessError] = useState<string | null>(null);
+  const [allowErrors, setAllowErrors] = useState(false);
+  const [snapshots, setSnapshots] = useState<ExportSnapshot[]>([]);
+
+  const loadSnapshots = async (bookId: number) => {
+    try {
+      setSnapshots(await apiFetch<ExportSnapshot[]>(`/api/books/${bookId}/snapshots`));
+    } catch {
+      setSnapshots([]);
+    }
+  };
+
+  const openSnapshots = async (b: Book) => {
+    if (snapshotBookId === b.id) {
+      setSnapshotBookId(null);
+      return;
+    }
+    setSnapshotBookId(b.id);
+    setReadiness(null);
+    setReadinessError(null);
+    setAllowErrors(false);
+    let from = 1;
+    let to = Math.min(Math.max(1, b.total_chapters), 10);
+    try {
+      const existing = await apiFetch<ExportSnapshot[]>(`/api/books/${b.id}/snapshots`);
+      setSnapshots(existing);
+      // Continue where the last early snapshot stopped.
+      const last = existing.find((s) => s.kind === "early");
+      if (last) {
+        from = Math.min(b.total_chapters, last.chapter_to + 1);
+        to = Math.min(b.total_chapters, from + 9);
+      }
+    } catch {
+      setSnapshots([]);
+    }
+    setRangeFrom(from);
+    setRangeTo(to);
+  };
+
+  const checkRange = async (bookId: number, from: number, to: number) => {
+    setReadinessError(null);
+    try {
+      const res = await apiFetch<ExportReadiness>(
+        `/api/books/${bookId}/readiness?chapter_from=${from}&chapter_to=${to}`
+      );
+      setReadiness(res);
+    } catch (e: unknown) {
+      setReadiness(null);
+      setReadinessError(e instanceof Error ? e.message : "Range is not valid");
+    }
+  };
+
+  useEffect(() => {
+    if (snapshotBookId === null) return;
+    if (rangeFrom < 1 || rangeTo < rangeFrom) {
+      setReadiness(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      checkRange(snapshotBookId, rangeFrom, rangeTo).catch(() => {});
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [snapshotBookId, rangeFrom, rangeTo]);
+
+  const handleCreateSnapshot = async (bookId: number) => {
+    setBusyId(bookId);
+    try {
+      await apiFetch(`/api/books/${bookId}/snapshots`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "early",
+          chapter_from: rangeFrom,
+          chapter_to: rangeTo,
+          allow_errors: allowErrors,
+        }),
+      });
+      await loadSnapshots(bookId);
+      await onRefresh();
+    } catch (e: unknown) {
+      // A blocked range carries the readiness payload; show it instead of a toast.
+      if (e instanceof Error && (e as Error & { payload?: unknown }).payload) {
+        setReadiness((e as Error & { payload: ExportReadiness }).payload);
+      }
+      onError(e instanceof Error ? e.message : "Snapshot failed");
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const handleUpload = async (file: File) => {
     setUploading(true);
@@ -461,6 +557,13 @@ export const LibraryPage: React.FC<Props> = ({
                     >
                       <Download size={13} /> Mode B
                     </button>
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => openSnapshots(b)}
+                      title="Export a finished chapter range as an immutable snapshot"
+                    >
+                      <Files size={13} /> Ranges
+                    </button>
                     {confirmDeleteId === b.id ? (
                       <div className="row-flex">
                         <button
@@ -489,6 +592,146 @@ export const LibraryPage: React.FC<Props> = ({
                       </button>
                     )}
                   </div>
+
+                  {snapshotBookId === b.id && (
+                    <div
+                      style={{
+                        marginTop: 12,
+                        paddingTop: 12,
+                        borderTop: "1px solid var(--border)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                      }}
+                    >
+                      <div className="row-flex">
+                        <span style={{ fontWeight: 600, fontSize: 13 }}>Range snapshot</span>
+                        <div className="row-flex">
+                          <label className="muted">
+                            Chapters{" "}
+                            <input
+                              type="number"
+                              min={1}
+                              max={b.total_chapters}
+                              value={rangeFrom}
+                              style={{ width: 70 }}
+                              onChange={(e) => setRangeFrom(Number(e.target.value) || 1)}
+                            />{" "}
+                            to{" "}
+                            <input
+                              type="number"
+                              min={1}
+                              max={b.total_chapters}
+                              value={rangeTo}
+                              style={{ width: 70 }}
+                              onChange={(e) => setRangeTo(Number(e.target.value) || 1)}
+                            />{" "}
+                            of {b.total_chapters}
+                          </label>
+                        </div>
+                      </div>
+
+                      {readinessError && <div className="muted">{readinessError}</div>}
+
+                      {readiness && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                          <div className="muted">
+                            {readiness.chapters.length} chapter(s) · {readiness.totals.done}{" "}
+                            translated · {readiness.totals.flagged} flagged ·{" "}
+                            {readiness.totals.pending} pending · {readiness.totals.error} failed
+                          </div>
+                          <div
+                            style={{
+                              maxHeight: 150,
+                              overflowY: "auto",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 2,
+                            }}
+                          >
+                            {readiness.chapters.map((c) => (
+                              <div key={c.chapter_id} className="row-flex">
+                                <span style={{ fontSize: 12 }}>
+                                  {c.chapter_index}. {c.title}
+                                </span>
+                                <span className="muted" style={{ fontSize: 12 }}>
+                                  {c.done}/{c.total}
+                                  {c.error > 0 && ` · ${c.error} failed`}
+                                  {c.pending > 0 && ` · ${c.pending} pending`}
+                                  {c.flagged > 0 && ` · ${c.flagged} flagged`}
+                                  {c.eligible ? (
+                                    <span className="badge good" style={{ marginLeft: 6 }}>
+                                      ready
+                                    </span>
+                                  ) : (
+                                    <span className="badge warn" style={{ marginLeft: 6 }}>
+                                      blocked
+                                    </span>
+                                  )}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+
+                          {readiness.totals.error > 0 && (
+                            <label className="muted" style={{ fontSize: 12 }}>
+                              <input
+                                type="checkbox"
+                                checked={allowErrors}
+                                onChange={(e) => setAllowErrors(e.target.checked)}
+                              />{" "}
+                              Include a placeholder for failed paragraphs (otherwise blocked)
+                            </label>
+                          )}
+
+                          <div className="row-flex">
+                            <button
+                              className="btn btn-sm btn-primary"
+                              disabled={
+                                busyId === b.id ||
+                                readiness.totals.pending > 0 ||
+                                (readiness.totals.error > 0 && !allowErrors)
+                              }
+                              onClick={() => handleCreateSnapshot(b.id)}
+                            >
+                              Save snapshot
+                            </button>
+                            <span className="muted" style={{ fontSize: 12 }}>
+                              {readiness.totals.pending > 0
+                                ? "Waiting for pending paragraphs in this range"
+                                : readiness.totals.error > 0 && !allowErrors
+                                  ? "Fixed by retrying or by allowing placeholders"
+                                  : "Written once, never modified"}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      {snapshots.length > 0 && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                          <span className="muted" style={{ fontSize: 12 }}>
+                            Saved snapshots
+                          </span>
+                          {snapshots.map((s) => (
+                            <div key={s.snapshot_id} className="row-flex">
+                              <span style={{ fontSize: 12 }}>
+                                {s.kind} · ch {s.chapter_from}–{s.chapter_to} ·{" "}
+                                {(s.file_size / 1024).toFixed(0)} KB · {s.created_at}
+                              </span>
+                              <a
+                                className="btn btn-sm"
+                                href={`/api/books/${s.book_id}/snapshots/${s.snapshot_id}/download`}
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                <Download size={12} /> EPUB
+                              </a>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             );

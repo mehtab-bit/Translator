@@ -131,17 +131,70 @@ export interface ParagraphItem {
   qa_flags: string[];
 }
 
+export interface ExportChapterReadiness {
+  chapter_id: number;
+  chapter_index: number;
+  title: string;
+  total: number;
+  done: number;
+  flagged: number;
+  error: number;
+  pending: number;
+  skipped: number;
+  eligible: boolean;
+}
+
+export interface ExportReadiness {
+  book_id: number;
+  chapter_from: number;
+  chapter_to: number;
+  chapters: ExportChapterReadiness[];
+  totals: {
+    total: number;
+    done: number;
+    flagged: number;
+    error: number;
+    pending: number;
+    skipped: number;
+  };
+  eligible: boolean;
+}
+
+export interface ExportSnapshot {
+  id: number;
+  book_id: number;
+  snapshot_id: string;
+  kind: "early" | "final";
+  chapter_from: number;
+  chapter_to: number;
+  mode: string;
+  file_sha256: string;
+  file_size: number;
+  pipeline_rev: string;
+  glossary_rev: number;
+  model_profile: string | null;
+  created_at: string;
+}
+
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
+    let payload: unknown;
     try {
       const data = await res.json();
-      msg = data.detail || msg;
+      payload = data.detail;
+      if (typeof data.detail === "string") {
+        msg = data.detail;
+      } else if (data.detail && typeof data.detail === "object" && "message" in data.detail) {
+        msg = String((data.detail as { message?: unknown }).message ?? msg);
+      }
     } catch {
       // ignore
     }
-    throw new Error(msg);
+    const error = new Error(msg) as Error & { payload?: unknown };
+    error.payload = payload;
+    throw error;
   }
   return res.json() as Promise<T>;
 }

@@ -36,6 +36,10 @@ LLM_REQUEST_TIMEOUT_SECONDS: float = 600.0
 DB_BACKUP_KEEP: int = 3
 DB_BACKUP_EVERY_BATCHES: int = 100
 
+# Bumped when translation/QA behaviour changes in a way that makes older
+# paragraphs incomparable. Stored on every export snapshot.
+PIPELINE_REV: str = "2.0-m3"
+
 
 def ensure_local_dirs() -> None:
     """Create all workspace directories and keep temp/cache env vars on D:."""

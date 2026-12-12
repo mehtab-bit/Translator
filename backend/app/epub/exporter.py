@@ -73,12 +73,25 @@ def export_book_epub(
     mode: str = "preserve",
     include_untranslated: bool = True,
     output_dir: Path | None = None,
+    chapter_from: int | None = None,
+    chapter_to: int | None = None,
+    error_placeholder: str | None = None,
+    out_path: Path | None = None,
 ) -> Path:
     """
     Export a book from SQLite to an English EPUB.
     mode='preserve' -> Mode A (Structure-Preserving In-Place DOM Patch)
     mode='clean'    -> Mode B (Clean Reflowable EPUB 3)
+
+    ``chapter_from``/``chapter_to`` are 1-based chapter indexes. Range exports
+    are only supported in clean mode: preserve mode patches the original EPUB
+    DOM, which has no notion of a chapter subset.
     """
+    if (chapter_from is not None or chapter_to is not None) and mode != "clean":
+        raise ValueError("Range export is only supported in clean mode")
+    if chapter_from is not None and chapter_to is not None and chapter_from > chapter_to:
+        raise ValueError("chapter_from must be <= chapter_to")
+
     out_dir = output_dir or EXPORTS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -90,17 +103,37 @@ def export_book_epub(
             "SELECT * FROM chapters WHERE book_id = ? ORDER BY chapter_index ASC",
             (book_id,),
         ).fetchall()
-        paras = conn.execute(
-            "SELECT * FROM paragraphs WHERE book_id = ? ORDER BY chapter_id ASC, para_index ASC",
-            (book_id,),
-        ).fetchall()
+        if chapter_from is not None or chapter_to is not None:
+            lo = chapter_from if chapter_from is not None else -10**9
+            hi = chapter_to if chapter_to is not None else 10**9
+            chapters = [c for c in chapters if lo <= c["chapter_index"] <= hi]
+            chapter_ids = [c["id"] for c in chapters]
+            if not chapter_ids:
+                raise ValueError("No chapters in the requested range")
+            placeholders = ",".join("?" for _ in chapter_ids)
+            paras = conn.execute(
+                f"""
+                SELECT * FROM paragraphs
+                WHERE chapter_id IN ({placeholders})
+                ORDER BY chapter_id ASC, para_index ASC
+                """,
+                chapter_ids,
+            ).fetchall()
+        else:
+            paras = conn.execute(
+                "SELECT * FROM paragraphs WHERE book_id = ? ORDER BY chapter_id ASC, para_index ASC",
+                (book_id,),
+            ).fetchall()
 
     base_title = book["title_en"] or book["title_src"] or f"book_{book_id}"
     suffix = "preserved" if mode == "preserve" else "clean"
-    out_path = out_dir / f"{_safe_stem(base_title)}_{book_id}_{suffix}.epub"
+    if out_path is None:
+        out_path = out_dir / f"{_safe_stem(base_title)}_{book_id}_{suffix}.epub"
 
     if mode == "clean":
-        return _export_clean_epub3(book, chapters, paras, out_path, include_untranslated)
+        return _export_clean_epub3(
+            book, chapters, paras, out_path, include_untranslated, error_placeholder
+        )
     return _export_structure_preserving(book, chapters, paras, out_path, include_untranslated)
 
 
@@ -301,6 +334,7 @@ def _export_clean_epub3(
     paras: list[Any],
     out_path: Path,
     include_untranslated: bool,
+    error_placeholder: str | None = None,
 ) -> Path:
     paras_by_ch: dict[int, list[Any]] = defaultdict(list)
     for p in paras:
@@ -337,12 +371,19 @@ def _export_clean_epub3(
         has_translated = False
         for p in ch_paras:
             txt = Database.effective_translation(p)
+            if txt is None and p["status"] == "skipped":
+                # Suppressed watermarks/dividers never surface in an export,
+                # even when untranslated text is allowed.
+                continue
             if txt is not None and p["status"] != "skipped":
                 has_translated = True
             if txt is None:
-                if not include_untranslated:
+                if p["status"] == "error" and error_placeholder is not None:
+                    txt = error_placeholder
+                elif not include_untranslated:
                     continue
-                txt = p["src_text"]
+                else:
+                    txt = p["src_text"]
             if txt == "" and p["status"] == "skipped":
                 continue
             inner = restore_inline_html(txt, _extract_tag_map(p["raw_html"]))

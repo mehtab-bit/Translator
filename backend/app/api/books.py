@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import uuid
@@ -14,6 +15,13 @@ from app.config import EXPORTS_DIR, UPLOADS_DIR
 from app.deps import app_state
 from app.epub.exporter import export_book_epub
 from app.epub.parser import ingest_epub_to_db
+from app.epub.snapshots import (
+    SNAPSHOT_KINDS,
+    SnapshotBlocked,
+    SnapshotError,
+    build_snapshot,
+    chapter_readiness,
+)
 from app.model_profiles import ProfileError, get_profile
 
 router = APIRouter(prefix="/api/books", tags=["books"])
@@ -36,6 +44,15 @@ class BookPatchRequest(BaseModel):
 class ExportRequest(BaseModel):
     mode: str = "preserve"  # 'preserve' or 'clean'
     include_untranslated: bool = True
+
+
+class SnapshotRequest(BaseModel):
+    kind: str = "early"  # 'early' or 'final'
+    chapter_from: int
+    chapter_to: int
+    # Early snapshots block on failed paragraphs by default; this is the
+    # explicit opt-in that ships a placeholder instead.
+    allow_errors: bool = False
 
 
 @router.get("")
@@ -177,6 +194,91 @@ def delete_book(book_id: int) -> dict[str, Any]:
         conn.execute("DELETE FROM books WHERE id = ?", (book_id,))
     epub_path.unlink(missing_ok=True)
     return {"deleted": book_id}
+
+
+@router.get("/{book_id}/readiness")
+def export_readiness(
+    book_id: int, chapter_from: int, chapter_to: int
+) -> dict[str, Any]:
+    """Per-chapter export readiness for a range (drives the export preview)."""
+    try:
+        return chapter_readiness(app_state.db, book_id, chapter_from, chapter_to)
+    except SnapshotError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/{book_id}/snapshots")
+def create_snapshot(book_id: int, body: SnapshotRequest) -> dict[str, Any]:
+    if body.kind not in SNAPSHOT_KINDS:
+        raise HTTPException(status_code=400, detail=f"kind must be one of {SNAPSHOT_KINDS}")
+    try:
+        return build_snapshot(
+            app_state.db,
+            book_id,
+            body.kind,
+            body.chapter_from,
+            body.chapter_to,
+            mode="clean",
+            allow_errors=body.allow_errors,
+            output_dir=EXPORTS_DIR,
+        )
+    except SnapshotBlocked as exc:
+        raise HTTPException(
+            status_code=409, detail={"message": str(exc), **exc.readiness}
+        ) from exc
+    except SnapshotError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/{book_id}/snapshots")
+def list_snapshots(book_id: int) -> list[dict[str, Any]]:
+    with app_state.db.read_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, book_id, snapshot_id, kind, chapter_from, chapter_to, mode,
+                   file_sha256, file_size, pipeline_rev, glossary_rev, model_profile,
+                   created_at,
+                   CASE WHEN file_path IS NULL THEN 0 ELSE 1 END AS has_file
+            FROM export_snapshots
+            WHERE book_id = ?
+            ORDER BY id DESC
+            """,
+            (book_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@router.get("/{book_id}/snapshots/{snapshot_id}/download")
+def download_snapshot(book_id: int, snapshot_id: str) -> FileResponse:
+    with app_state.db.read_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM export_snapshots WHERE book_id = ? AND snapshot_id = ?",
+            (book_id, snapshot_id),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Snapshot not found")
+
+    path = Path(row["file_path"])
+    if not path.exists():
+        raise HTTPException(status_code=410, detail="Snapshot file is missing")
+    if path.resolve().parent != EXPORTS_DIR.resolve():
+        raise HTTPException(status_code=410, detail="Snapshot file moved outside exports/")
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != row["file_sha256"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Snapshot file no longer matches its recorded checksum",
+        )
+
+    return FileResponse(
+        path=path,
+        media_type="application/epub+zip",
+        filename=path.name,
+    )
 
 
 @router.post("/{book_id}/export")

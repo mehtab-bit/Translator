@@ -173,9 +173,37 @@ CREATE INDEX IF NOT EXISTS idx_glossary_source ON glossary(book_id, source);
 """
 
 
+# Migration 3: immutable export snapshots. A snapshot row is only written
+# after the EPUB has been renamed into place atomically.
+EXPORT_SNAPSHOTS_SQL = """
+CREATE TABLE IF NOT EXISTS export_snapshots (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id         INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    snapshot_id     TEXT NOT NULL UNIQUE,
+    kind            TEXT NOT NULL CHECK (kind IN ('early', 'final')),
+    chapter_from    INTEGER NOT NULL,
+    chapter_to      INTEGER NOT NULL,
+    mode            TEXT NOT NULL DEFAULT 'clean' CHECK (mode IN ('clean', 'preserve')),
+    file_path       TEXT NOT NULL,
+    file_sha256     TEXT NOT NULL,
+    file_size       INTEGER NOT NULL DEFAULT 0,
+    pipeline_rev    TEXT NOT NULL,
+    glossary_rev    INTEGER NOT NULL DEFAULT 0,
+    model_profile   TEXT,
+    manifest_json   TEXT NOT NULL DEFAULT '{}',
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(book_id, snapshot_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_snapshots_book
+    ON export_snapshots(book_id, created_at);
+"""
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline", BASELINE_SQL),
     Migration(2, "glossary_source", GLOSSARY_SOURCE_SQL),
+    Migration(3, "export_snapshots", EXPORT_SNAPSHOTS_SQL),
 )
 
 LATEST_VERSION: int = MIGRATIONS[-1].version
