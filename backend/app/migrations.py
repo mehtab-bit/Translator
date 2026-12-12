@@ -200,10 +200,39 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_book
 """
 
 
+# Migration 4: priority ranges let the user pull a later chapter range forward
+# without losing resume semantics (status stays the only progress pointer).
+PRIORITY_RANGES_SQL = """
+ALTER TABLE paragraphs ADD COLUMN priority_rank INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE paragraphs ADD COLUMN out_of_order INTEGER NOT NULL DEFAULT 0;
+
+CREATE INDEX IF NOT EXISTS idx_paras_priority
+    ON paragraphs(book_id, status, priority_rank DESC, chapter_id, para_index);
+
+CREATE TABLE IF NOT EXISTS priority_ranges (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id         INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    chapter_from    INTEGER NOT NULL,
+    chapter_to      INTEGER NOT NULL,
+    rank            INTEGER NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'completed', 'cancelled')),
+    total_paras     INTEGER NOT NULL DEFAULT 0,
+    done_paras      INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_priority_ranges_book
+    ON priority_ranges(book_id, status);
+"""
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline", BASELINE_SQL),
     Migration(2, "glossary_source", GLOSSARY_SOURCE_SQL),
     Migration(3, "export_snapshots", EXPORT_SNAPSHOTS_SQL),
+    Migration(4, "priority_ranges", PRIORITY_RANGES_SQL),
 )
 
 LATEST_VERSION: int = MIGRATIONS[-1].version

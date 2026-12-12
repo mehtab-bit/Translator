@@ -176,6 +176,22 @@ export interface ExportSnapshot {
   created_at: string;
 }
 
+export interface PriorityRange {
+  id: number;
+  book_id: number;
+  chapter_from: number;
+  chapter_to: number;
+  rank: number;
+  status: "active" | "completed" | "cancelled";
+  total_paras: number;
+  done: number;
+  pending: number;
+  error: number;
+  total: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {

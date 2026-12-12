@@ -22,6 +22,7 @@ from app.llm.client import (
 )
 from app.llm.server_mgr import LlamaServerManager
 from app.model_profiles import ModelProfile, resolve_profile
+from app.priority import refresh_priority_ranges
 from app.translator.consistency import (
     apply_replacements_to_db,
     is_valid_title,
@@ -697,12 +698,14 @@ class TranslationWorker:
                         max_output_tokens = min(max_output_tokens, profile.max_output_tokens)
                     glossary_limit = 60 if ctx_size >= 6000 else 35
 
-                    # Next pending paragraph determines current chapter
+                    # Next pending paragraph determines the current chapter.
+                    # A priority range (M4) raises priority_rank so a later
+                    # range jumps the queue; everything else stays in order.
                     next_p = conn.execute(
                         """
-                        SELECT chapter_id FROM paragraphs
+                        SELECT chapter_id, priority_rank FROM paragraphs
                         WHERE book_id = ? AND status = 'pending'
-                        ORDER BY chapter_id ASC, para_index ASC
+                        ORDER BY priority_rank DESC, chapter_id ASC, para_index ASC
                         LIMIT 1
                         """,
                         (book_id,),
@@ -838,7 +841,9 @@ class TranslationWorker:
                             SET trans_text = COALESCE(NULLIF(?, ''), trans_text),
                                 polish_text = ?,
                                 status = ?, qa_flags_json = ?, retry_count = retry_count + ?,
-                                tokens_out = ?, updated_at = datetime('now')
+                                tokens_out = ?,
+                                out_of_order = CASE WHEN priority_rank > 0 THEN 1 ELSE out_of_order END,
+                                updated_at = datetime('now')
                             WHERE id = ?
                             """,
                             (
@@ -879,6 +884,7 @@ class TranslationWorker:
                         wconn.execute("UPDATE chapters SET status = 'done' WHERE id = ?", (ch_id,))
 
                 counts = self.db.refresh_book_counts(book_id)
+                refresh_priority_ranges(self.db, book_id)
 
                 # One cheap per-chapter consistency call fixes variant spellings while
                 # the chapter is still fresh and before the book-level title pass.

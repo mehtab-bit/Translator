@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Pause, Play } from "lucide-react";
-import { apiFetch, Book, GpuStats } from "../api/client";
+import { apiFetch, Book, GpuStats, PriorityRange } from "../api/client";
 
 interface LiveItem {
   id: number;
@@ -37,6 +37,41 @@ export const MonitorPage: React.FC<Props> = ({
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [logLevel, setLogLevel] = useState<string>("all");
   const [chapterLabel, setChapterLabel] = useState<string>("");
+  const [ranges, setRanges] = useState<PriorityRange[]>([]);
+  const [rangeFrom, setRangeFrom] = useState(1);
+  const [rangeTo, setRangeTo] = useState(1);
+  const [rangeError, setRangeError] = useState<string | null>(null);
+
+  const loadRanges = (bookId: number) => {
+    apiFetch<PriorityRange[]>(`/api/books/${bookId}/priority-ranges`)
+      .then(setRanges)
+      .catch(() => setRanges([]));
+  };
+
+  const handlePrioritize = async (bookId: number) => {
+    setRangeError(null);
+    try {
+      await apiFetch(`/api/books/${bookId}/priority-ranges`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chapter_from: rangeFrom, chapter_to: rangeTo }),
+      });
+      loadRanges(bookId);
+      await onRefresh();
+    } catch (e: unknown) {
+      setRangeError(e instanceof Error ? e.message : "Could not create the range");
+    }
+  };
+
+  const handleCancelRange = async (bookId: number, rangeId: number) => {
+    setRangeError(null);
+    try {
+      await apiFetch(`/api/books/${bookId}/priority-ranges/${rangeId}`, { method: "DELETE" });
+      loadRanges(bookId);
+    } catch (e: unknown) {
+      setRangeError(e instanceof Error ? e.message : "Could not cancel the range");
+    }
+  };
 
   const activeBook =
     books.find((b) => b.status === "running") ||
@@ -47,7 +82,15 @@ export const MonitorPage: React.FC<Props> = ({
   useEffect(() => {
     if (!activeBook) return;
     apiFetch<LogEntry[]>(`/api/jobs/${activeBook.id}/logs`).then(setLogs).catch(() => {});
+    loadRanges(activeBook.id);
   }, [activeBook?.id, activeBook?.done_paras]);
+
+  useEffect(() => {
+    if (!activeBook) return;
+    setRangeFrom(1);
+    setRangeTo(Math.min(Math.max(1, activeBook.total_chapters), 10));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeBook?.id, activeBook?.total_chapters]);
 
   useEffect(() => {
     const es = new EventSource("/api/jobs/stream");
@@ -158,6 +201,93 @@ export const MonitorPage: React.FC<Props> = ({
           </div>
         )}
       </div>
+
+      {activeBook && (
+        <div className="card">
+          <div className="card-header">
+            <h2 className="card-title">Priority queue</h2>
+            <span className="muted">
+              Translation follows chapter order unless a range is prioritized
+            </span>
+          </div>
+
+          <div className="row-flex">
+            <label className="muted">
+              Chapters{" "}
+              <input
+                type="number"
+                min={1}
+                max={activeBook.total_chapters}
+                value={rangeFrom}
+                style={{ width: 70 }}
+                onChange={(e) => setRangeFrom(Number(e.target.value) || 1)}
+              />{" "}
+              to{" "}
+              <input
+                type="number"
+                min={1}
+                max={activeBook.total_chapters}
+                value={rangeTo}
+                style={{ width: 70 }}
+                onChange={(e) => setRangeTo(Number(e.target.value) || 1)}
+              />{" "}
+              of {activeBook.total_chapters}
+            </label>
+            <button
+              className="btn btn-sm btn-primary"
+              onClick={() => handlePrioritize(activeBook.id)}
+            >
+              Prioritize
+            </button>
+            <span className="muted" style={{ fontSize: 12 }}>
+              The worker finishes the current batch, then jumps here.
+            </span>
+          </div>
+
+          {rangeError && (
+            <div className="muted" style={{ marginTop: 8 }}>
+              {rangeError}
+            </div>
+          )}
+
+          {ranges.length > 0 && (
+            <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 4 }}>
+              {ranges.map((r) => (
+                <div key={r.id} className="row-flex">
+                  <span style={{ fontSize: 12 }}>
+                    Ch {r.chapter_from}–{r.chapter_to} · rank {r.rank} · {r.done}/{r.total}
+                    {r.pending > 0 && ` · ${r.pending} pending`}
+                    {r.error > 0 && ` · ${r.error} failed`}
+                    {r.status === "active" && (
+                      <span className="badge good" style={{ marginLeft: 6 }}>
+                        prioritized
+                      </span>
+                    )}
+                    {r.status === "completed" && (
+                      <span className="badge" style={{ marginLeft: 6 }}>
+                        completed
+                      </span>
+                    )}
+                    {r.status === "cancelled" && (
+                      <span className="badge warn" style={{ marginLeft: 6 }}>
+                        cancelled
+                      </span>
+                    )}
+                  </span>
+                  {r.status === "active" && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => handleCancelRange(activeBook.id, r.id)}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="grid-2">
         <div className="card">

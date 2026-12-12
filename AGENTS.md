@@ -40,6 +40,7 @@ npm --prefix frontend run dev                # Vite dev server, proxies /api to 
 - `backend/app/model_profiles.py` + `backend/app/profiles/*.json` — per-language model profiles (GGUF file, ctx ladder, sampling, roles). Loaded once per process.
 - `backend/app/epub/exporter.py` — `export_book_epub(db, book_id, mode, output_dir=..., chapter_from=..., chapter_to=..., error_placeholder=..., out_path=...)`; clean mode is the only one that supports ranges.
 - `backend/app/epub/snapshots.py` — immutable range snapshots: readiness gate, `export_snapshots` row, `.manifest.json` beside the EPUB, sha256 recorded. Files are temp-written then `os.replace`d before the row is inserted.
+- `backend/app/priority.py` — priority ranges: raises `paragraphs.priority_rank` for pending rows; the worker picks `ORDER BY priority_rank DESC, chapter_id, para_index`. Ranks increase per book, so the newest request wins.
 - `backend/app/logging_setup.py` — rotating file log at `data/logs/app.log`.
 - `frontend/src/App.tsx` — 4-tab SPA (Library/Monitor/Glossary/Reader), no router; hand-written CSS variables in `src/index.css`. Backend response fields must be mirrored in `src/api/client.ts`.
 - `scripts/benchmark.py` / `scripts/trim_epub.py` — isolated real-model test harness; `--fresh` deletes the scratch DB, omit it to resume.
@@ -63,6 +64,6 @@ npm --prefix frontend run dev                # Vite dev server, proxies /api to 
 - Model profile precedence: explicit `settings.profile` (or `settings.profiles[role]`) > explicit `settings.model_name` > language-default profile > first local GGUF. Profiles are read once per process — restart the backend after editing `backend/app/profiles/*.json`. `GET /api/profiles` lists them; `scripts/benchmark.py --profile NAME` benchmarks one.
 - `qa_flagged` counts toward progress but is an untranslated-quality flag; `error` is a missing translation and does not count.
 - Export snapshots are immutable: never overwrite a file in `exports/` or edit its row. A rebuilt range is a new snapshot with a new ID. Downloads verify `file_sha256` and refuse to serve a modified file; `EXPORTS_DIR` is monkeypatched in tests, so read it from `app.api.books` / pass `output_dir=` rather than importing it at call sites.
-- Resume relies on `paragraphs.status='pending'`, not chapter pointers; each batch is committed before advancing.
+- Resume relies on `paragraphs.status='pending'`, not chapter pointers; each batch is committed before advancing. Priority ranges only change `priority_rank`, never status, so pausing or killing mid-range still resumes exactly.
 - `data/bench/sancun_1ch.db` is a partially translated real-model scratch run (Qwen3-4B), not the library — don't confuse it with `data/translator.db`.
 - Measured baseline on the 6 GB RTX 3050: Qwen3-4B-Instruct-2507-Q4_K_M at 8192 ctx ≈ 35 tok/s, ~4 s/paragraph with critic + consistency on (~130 h for 1455 chapters).

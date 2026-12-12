@@ -23,6 +23,12 @@ from app.epub.snapshots import (
     chapter_readiness,
 )
 from app.model_profiles import ProfileError, get_profile
+from app.priority import (
+    PriorityError,
+    cancel_priority_range,
+    create_priority_range,
+    list_priority_ranges,
+)
 
 router = APIRouter(prefix="/api/books", tags=["books"])
 
@@ -53,6 +59,11 @@ class SnapshotRequest(BaseModel):
     # Early snapshots block on failed paragraphs by default; this is the
     # explicit opt-in that ships a placeholder instead.
     allow_errors: bool = False
+
+
+class PriorityRangeRequest(BaseModel):
+    chapter_from: int
+    chapter_to: int
 
 
 @router.get("")
@@ -194,6 +205,27 @@ def delete_book(book_id: int) -> dict[str, Any]:
         conn.execute("DELETE FROM books WHERE id = ?", (book_id,))
     epub_path.unlink(missing_ok=True)
     return {"deleted": book_id}
+
+
+@router.get("/{book_id}/priority-ranges")
+def get_priority_ranges(book_id: int) -> list[dict[str, Any]]:
+    return list_priority_ranges(app_state.db, book_id)
+
+
+@router.post("/{book_id}/priority-ranges")
+def create_priority(book_id: int, body: PriorityRangeRequest) -> dict[str, Any]:
+    try:
+        return create_priority_range(app_state.db, book_id, body.chapter_from, body.chapter_to)
+    except PriorityError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/{book_id}/priority-ranges/{range_id}")
+def delete_priority(book_id: int, range_id: int) -> dict[str, Any]:
+    try:
+        return cancel_priority_range(app_state.db, book_id, range_id)
+    except PriorityError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/{book_id}/readiness")
