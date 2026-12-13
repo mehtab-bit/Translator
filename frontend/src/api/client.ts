@@ -192,6 +192,54 @@ export interface PriorityRange {
   updated_at: string;
 }
 
+export interface CleanupOccurrence {
+  paragraph_id: number;
+  chapter_index: number;
+  chapter_title: string | null;
+  para_index: number;
+}
+
+export interface CleanupItem {
+  text_hash: string;
+  text: string;
+  block_class: string;
+  confidence: "high" | "medium" | "low" | null;
+  state: string | null;
+  reason: string | null;
+  rule: string | null;
+  status: string;
+  occurrences: CleanupOccurrence[];
+  context?: { before: string[]; after: string[] };
+}
+
+export interface CleanupSummary {
+  book_id: number;
+  total_paras: number;
+  classes: Record<string, number>;
+  suppressed: number;
+  skipped: number;
+  suppress_ratio: number;
+  review_count: number;
+  needs_attention: boolean;
+}
+
+export interface CleanupDecision {
+  id: number;
+  book_id: number;
+  text_hash: string;
+  block_class: string;
+  decision: "suppress" | "keep";
+  source: string;
+  sample_text: string;
+  created_at: string;
+}
+
+export interface CleanupPayload {
+  summary: CleanupSummary;
+  items: CleanupItem[];
+  decisions: CleanupDecision[];
+}
+
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {

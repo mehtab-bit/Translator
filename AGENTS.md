@@ -31,7 +31,7 @@ npm --prefix frontend run dev                # Vite dev server, proxies /api to 
 
 - `backend/app/main.py` — FastAPI app + lifespan (logging, backup, crash recovery, auto-resume, shutdown). Serves `frontend/dist` via a catch-all; UI edits at `:8000` need `npm run build`.
 - `backend/app/deps.py` — module-level `app_state` singleton: DB, `LlamaServerManager`, `EventBus`, model downloader, single `TranslationWorker`.
-- `backend/app/api/*` — routers `books`, `jobs`, `glossary`, `reader`, `system`.
+- `backend/app/api/*` — routers `books`, `jobs`, `glossary`, `reader`, `system`, `profiles`, `cleanup`.
 - `backend/app/translator/pipeline.py` — worker loop: batch translate → deterministic QA → repair → LLM critic → chapter consistency; retries, resume, completion.
 - `backend/app/translator/consistency.py` — safe name/term variant fixes (`from`/`to` must normalize to the same key, so meaning cannot change).
 - `backend/app/translator/scout.py` — glossary entity discovery; ranges wider than 12 chapters are sampled evenly, not just the opening.
@@ -40,9 +40,11 @@ npm --prefix frontend run dev                # Vite dev server, proxies /api to 
 - `backend/app/model_profiles.py` + `backend/app/profiles/*.json` — per-language model profiles (GGUF file, ctx ladder, sampling, roles). Loaded once per process.
 - `backend/app/epub/exporter.py` — `export_book_epub(db, book_id, mode, output_dir=..., chapter_from=..., chapter_to=..., error_placeholder=..., out_path=...)`; clean mode is the only one that supports ranges.
 - `backend/app/epub/snapshots.py` — immutable range snapshots: readiness gate, `export_snapshots` row, `.manifest.json` beside the EPUB, sha256 recorded. Files are temp-written then `os.replace`d before the row is inserted.
+- `backend/app/epub/classify.py` — Phase A: `normalize_source`, `text_hash`, `position_bucket`, `detect_repetition`, `classify_block` (block class + confidence + suppression verdict). Deterministic only; no LLM.
+- `backend/app/epub/cleanup.py` — review queue (`review_items` grouped by text hash), `set_decision`, `reclassify`, `summary` (3% suppression warning), `log_summary` called after ingest.
 - `backend/app/priority.py` — priority ranges: raises `paragraphs.priority_rank` for pending rows; the worker picks `ORDER BY priority_rank DESC, chapter_id, para_index`. Ranks increase per book, so the newest request wins.
 - `backend/app/logging_setup.py` — rotating file log at `data/logs/app.log`.
-- `frontend/src/App.tsx` — 4-tab SPA (Library/Monitor/Glossary/Reader), no router; hand-written CSS variables in `src/index.css`. Backend response fields must be mirrored in `src/api/client.ts`.
+- `frontend/src/App.tsx` — 5-tab SPA (Library/Monitor/Glossary/Cleanup/Reader), no router; hand-written CSS variables in `src/index.css`. Backend response fields must be mirrored in `src/api/client.ts`.
 - `scripts/benchmark.py` / `scripts/trim_epub.py` — isolated real-model test harness; `--fresh` deletes the scratch DB, omit it to resume.
 
 ## Gotchas
@@ -63,6 +65,12 @@ npm --prefix frontend run dev                # Vite dev server, proxies /api to 
 - Glossary rows carry `source` (`seed`/`scout`/`user`/`legacy`). Scout only rewrites `scout` rows; `legacy` rows (pre-v2 databases) are treated as user-owned. Any `PATCH /api/glossary/item/{id}` marks the row `user`, so never "fix" that by removing the marker.
 - Model profile precedence: explicit `settings.profile` (or `settings.profiles[role]`) > explicit `settings.model_name` > language-default profile > first local GGUF. Profiles are read once per process — restart the backend after editing `backend/app/profiles/*.json`. `GET /api/profiles` lists them; `scripts/benchmark.py --profile NAME` benchmarks one.
 - `qa_flagged` counts toward progress but is an untranslated-quality flag; `error` is a missing translation and does not count.
+- Phase A cleanup is deterministic and runs at ingest: `normalize_source` (full-width **alphanumerics** → ASCII, zero-width/control chars dropped, whitespace collapsed; full-width CJK punctuation is preserved) then `classify_block` per block. Blocks get `block_class`, `suppress_confidence`, `suppress_reason`, `suppress_rule`, `source_hash`.
+- Suppression is a flagged state, never deletion: `status='suppressed'` keeps `src_text`, counts as done in `refresh_book_counts`, is skipped by both export modes, and is restorable in one call. `cleanup_decisions` is keyed by `(book_id, text_hash)` and survives `reclassify`.
+- Auto-suppress gate is deliberately narrow — high confidence **and** either `repeat_same_position` (same line at the same position in ≥2 chapters) or a short/latin link-like block (`has_contact and (latin_heavy or ≤25 chars)`). Heading/scene_break/navigation/author_note are never auto-suppressed; dialogue that merely mentions a URL stays `promo`/medium and waits in the review queue.
+- `skipped` is different from `suppressed`: those blocks are "not part of the book" (pure watermark lines, `——` dividers). `is_mostly_watermark()` decides — a narrative paragraph that merely *contains* an inline site URL is kept and translated. `reclassify` restores legacy `skipped` rows that only matched an ad pattern, but leaves dividers/pure ads skipped.
+- `reclassify` is a whole-book synchronous pass (~25 s for 67k paragraphs); run it after rule changes. It never suppresses a row that already has a translation, except through an explicit user decision.
+- Inline ads inside narrative paragraphs (trailing `本站最新网址…`, mid-sentence `www.xxx.com`) are *not* block-level junk and are left for the export-time text cleanup pass, not Phase A.
 - Export snapshots are immutable: never overwrite a file in `exports/` or edit its row. A rebuilt range is a new snapshot with a new ID. Downloads verify `file_sha256` and refuse to serve a modified file; `EXPORTS_DIR` is monkeypatched in tests, so read it from `app.api.books` / pass `output_dir=` rather than importing it at call sites.
 - Resume relies on `paragraphs.status='pending'`, not chapter pointers; each batch is committed before advancing. Priority ranges only change `priority_rank`, never status, so pausing or killing mid-range still resumes exactly.
 - `data/bench/sancun_1ch.db` is a partially translated real-model scratch run (Qwen3-4B), not the library — don't confuse it with `data/translator.db`.

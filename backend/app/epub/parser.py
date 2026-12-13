@@ -12,10 +12,19 @@ from typing import Any
 from lxml import etree, html as lxml_html
 
 from app.db import Database
+from app.epub.classify import (
+    classify_block,
+    detect_repetition,
+    normalize_source,
+    position_bucket,
+    text_hash,
+)
+from app.epub.cleanup import log_summary as log_cleanup_summary
 from app.epub.inline_tags import extract_ruby_and_inline
 from app.epub.normalizer import (
     detect_cjk_language,
     is_chapter_heading_text,
+    is_mostly_watermark,
     is_ornamental_divider,
     is_watermark_line,
     normalize_whitespace,
@@ -483,6 +492,13 @@ def ingest_epub_to_db(
 
         ruby_counts: dict[tuple[str, str], int] = {}
 
+        # Phase A runs synchronously here so the review queue exists before the
+        # first batch is translated. Cross-chapter repetition needs the whole
+        # book, so it is computed once up front.
+        repetition_map = detect_repetition(
+            [[blk.src_clean_text for blk in ch["blocks"]] for ch in chapters_data]
+        )
+
         for ch in chapters_data:
             ch_cur = conn.execute(
                 """
@@ -493,26 +509,62 @@ def ingest_epub_to_db(
             )
             ch_id = int(ch_cur.lastrowid)
 
+            block_total = len(ch["blocks"])
             for p_idx, blk in enumerate(ch["blocks"], start=1):
                 for surf, read in blk.ruby_pairs:
                     ruby_counts[(surf, read)] = ruby_counts.get((surf, read), 0) + 1
 
+                src_text = normalize_source(blk.src_text)
+                src_clean = normalize_source(blk.src_clean_text)
+                src_hash = text_hash(src_clean)
+
                 skip_reason = None
-                if filter_watermarks and is_watermark_line(blk.src_clean_text):
-                    skip_reason = "watermark"
-                elif is_ornamental_divider(blk.src_clean_text):
+                if filter_watermarks and is_watermark_line(src_clean):
+                    # Only blocks that are essentially all ad are dropped. A
+                    # narrative paragraph carrying an inline URL is real text:
+                    # it is classified below and waits in the review queue.
+                    if is_mostly_watermark(src_clean):
+                        skip_reason = "watermark"
+                elif is_ornamental_divider(src_clean):
                     skip_reason = "divider"
 
-                status = "skipped" if skip_reason else "pending"
-                trans_val = blk.src_clean_text if skip_reason == "divider" else ("" if skip_reason == "watermark" else None)
+                decision = classify_block(
+                    src_clean,
+                    position=position_bucket(p_idx, block_total),
+                    repetition=repetition_map.get(src_clean),
+                    is_heading_candidate=blk.is_heading,
+                )
+                block_class = decision.block_class
+                suppress_state: str | None = None
+                suppress_confidence: str | None = decision.confidence
+                suppress_reason = decision.reason
+                suppress_rule = decision.rule
+
+                if skip_reason:
+                    # The legacy watermark/divider filters keep their meaning:
+                    # the block is not part of the book at all.
+                    status = "skipped"
+                    block_class = block_class if block_class != "body" else (
+                        "scene_break" if skip_reason == "divider" else "watermark"
+                    )
+                    trans_val = src_clean if skip_reason == "divider" else ""
+                elif decision.suppressed:
+                    status = "suppressed"
+                    suppress_state = "auto"
+                    trans_val = ""
+                else:
+                    status = "pending"
+                    trans_val = None
 
                 conn.execute(
                     """
                     INSERT INTO paragraphs (
                         book_id, chapter_id, para_index, spine_href, node_xpath,
-                        sub_index, raw_html, src_text, src_clean_text, trans_text, status
+                        sub_index, raw_html, src_text, src_clean_text, trans_text, status,
+                        block_class, suppress_state, suppress_confidence, suppress_reason,
+                        suppress_rule, source_hash
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         book_id,
@@ -522,10 +574,16 @@ def ingest_epub_to_db(
                         blk.node_path,
                         blk.sub_index,
                         blk.raw_html,
-                        blk.src_text,
-                        blk.src_clean_text,
+                        src_text,
+                        src_clean,
                         trans_val,
                         status,
+                        block_class,
+                        suppress_state,
+                        suppress_confidence,
+                        suppress_reason,
+                        suppress_rule,
+                        src_hash,
                     ),
                 )
 
@@ -551,4 +609,5 @@ def ingest_epub_to_db(
 
     db.refresh_book_counts(book_id)
     db.log_job(book_id, "info", f"Imported '{parsed.title_src}' ({parsed.source_lang}, {len(chapters_data)} chapters).")
+    log_cleanup_summary(db, book_id)
     return book_id

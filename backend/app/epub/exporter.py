@@ -264,8 +264,8 @@ def _export_structure_preserving(
                             if include_untranslated:
                                 continue
                             txt = ""
-                        if txt == "" and row["status"] == "skipped":
-                            # Remove filtered watermark element cleanly
+                        if txt == "" and row["status"] in ("skipped", "suppressed"):
+                            # Remove filtered/suppressed element cleanly
                             parent = target_el.getparent()
                             if parent is not None:
                                 parent.remove(target_el)
@@ -281,7 +281,7 @@ def _export_structure_preserving(
                             txt = Database.effective_translation(row)
                             if txt is None:
                                 txt = row["src_text"] if include_untranslated else ""
-                            if txt == "" and row["status"] == "skipped":
+                            if txt == "" and row["status"] in ("skipped", "suppressed"):
                                 continue
                             p_el = etree.SubElement(target_el, "p")
                             inner = restore_inline_html(txt, _extract_tag_map(row["raw_html"]))
@@ -371,11 +371,11 @@ def _export_clean_epub3(
         has_translated = False
         for p in ch_paras:
             txt = Database.effective_translation(p)
-            if txt is None and p["status"] == "skipped":
+            if txt is None and p["status"] in ("skipped", "suppressed"):
                 # Suppressed watermarks/dividers never surface in an export,
                 # even when untranslated text is allowed.
                 continue
-            if txt is not None and p["status"] != "skipped":
+            if txt is not None and p["status"] not in ("skipped", "suppressed"):
                 has_translated = True
             if txt is None:
                 if p["status"] == "error" and error_placeholder is not None:
@@ -384,7 +384,7 @@ def _export_clean_epub3(
                     continue
                 else:
                     txt = p["src_text"]
-            if txt == "" and p["status"] == "skipped":
+            if txt == "" and p["status"] in ("skipped", "suppressed"):
                 continue
             inner = restore_inline_html(txt, _extract_tag_map(p["raw_html"]))
             cls = ' class="divider"' if p["status"] == "skipped" else ""

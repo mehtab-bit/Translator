@@ -228,11 +228,114 @@ CREATE INDEX IF NOT EXISTS idx_priority_ranges_book
 """
 
 
+# Migration 5: Phase A cleanup. `suppressed` becomes a paragraph status, so the
+# paragraphs table is rebuilt (SQLite cannot alter a CHECK constraint). Columns
+# for the block class and suppression evidence are additive, and user decisions
+# are stored per book + text hash so they survive re-runs.
+CLEANUP_PHASE_A_SQL = """
+CREATE TABLE paragraphs_new (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id         INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    chapter_id      INTEGER NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+    para_index      INTEGER NOT NULL,
+    spine_href      TEXT NOT NULL,
+    node_xpath      TEXT NOT NULL,
+    sub_index       INTEGER NOT NULL DEFAULT 0,
+    raw_html        TEXT NOT NULL,
+    src_text        TEXT NOT NULL,
+    src_clean_text  TEXT NOT NULL,
+    trans_text      TEXT,
+    polish_text     TEXT,
+    manual_override TEXT,
+    status          TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'done', 'qa_flagged', 'skipped', 'error', 'suppressed')),
+    qa_flags_json   TEXT NOT NULL DEFAULT '[]',
+    retry_count     INTEGER NOT NULL DEFAULT 0,
+    tokens_out      INTEGER NOT NULL DEFAULT 0,
+    priority_rank   INTEGER NOT NULL DEFAULT 0,
+    out_of_order    INTEGER NOT NULL DEFAULT 0,
+    block_class     TEXT NOT NULL DEFAULT 'body',
+    suppress_state  TEXT CHECK (suppress_state IN ('auto', 'user', 'confirmed', 'restored')
+                                OR suppress_state IS NULL),
+    suppress_confidence TEXT CHECK (suppress_confidence IN ('high', 'medium', 'low')
+                                    OR suppress_confidence IS NULL),
+    suppress_reason TEXT,
+    suppress_rule   TEXT,
+    source_hash     TEXT,
+    updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(book_id, chapter_id, para_index)
+);
+
+INSERT INTO paragraphs_new (
+    id, book_id, chapter_id, para_index, spine_href, node_xpath, sub_index,
+    raw_html, src_text, src_clean_text, trans_text, polish_text, manual_override,
+    status, qa_flags_json, retry_count, tokens_out, priority_rank, out_of_order,
+    updated_at
+)
+SELECT
+    id, book_id, chapter_id, para_index, spine_href, node_xpath, sub_index,
+    raw_html, src_text, src_clean_text, trans_text, polish_text, manual_override,
+    status, qa_flags_json, retry_count, tokens_out, priority_rank, out_of_order,
+    updated_at
+FROM paragraphs;
+
+DROP TABLE paragraphs;
+ALTER TABLE paragraphs_new RENAME TO paragraphs;
+
+CREATE INDEX IF NOT EXISTS idx_paras_work
+    ON paragraphs(book_id, status, chapter_id, para_index);
+
+CREATE INDEX IF NOT EXISTS idx_paras_spine
+    ON paragraphs(book_id, spine_href, para_index);
+
+CREATE INDEX IF NOT EXISTS idx_paras_priority
+    ON paragraphs(book_id, status, priority_rank DESC, chapter_id, para_index);
+
+CREATE INDEX IF NOT EXISTS idx_paras_cleanup
+    ON paragraphs(book_id, block_class, status);
+
+CREATE TRIGGER paragraphs_ai AFTER INSERT ON paragraphs BEGIN
+    INSERT INTO paragraphs_fts(rowid, src_text, trans_text)
+    VALUES (new.id, new.src_text, coalesce(new.manual_override, new.polish_text, new.trans_text, ''));
+END;
+
+CREATE TRIGGER paragraphs_ad AFTER DELETE ON paragraphs BEGIN
+    INSERT INTO paragraphs_fts(paragraphs_fts, rowid, src_text, trans_text)
+    VALUES ('delete', old.id, old.src_text, coalesce(old.manual_override, old.polish_text, old.trans_text, ''));
+END;
+
+CREATE TRIGGER paragraphs_au AFTER UPDATE ON paragraphs BEGIN
+    INSERT INTO paragraphs_fts(paragraphs_fts, rowid, src_text, trans_text)
+    VALUES ('delete', old.id, old.src_text, coalesce(old.manual_override, old.polish_text, old.trans_text, ''));
+    INSERT INTO paragraphs_fts(rowid, src_text, trans_text)
+    VALUES (new.id, new.src_text, coalesce(new.manual_override, new.polish_text, new.trans_text, ''));
+END;
+
+INSERT INTO paragraphs_fts(paragraphs_fts) VALUES ('rebuild');
+
+CREATE TABLE IF NOT EXISTS cleanup_decisions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id     INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    text_hash   TEXT NOT NULL,
+    block_class TEXT NOT NULL,
+    decision    TEXT NOT NULL CHECK (decision IN ('suppress', 'keep')),
+    source      TEXT NOT NULL DEFAULT 'user' CHECK (source IN ('user', 'rule')),
+    sample_text TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(book_id, text_hash)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cleanup_decisions_book
+    ON cleanup_decisions(book_id, decision);
+"""
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline", BASELINE_SQL),
     Migration(2, "glossary_source", GLOSSARY_SOURCE_SQL),
     Migration(3, "export_snapshots", EXPORT_SNAPSHOTS_SQL),
     Migration(4, "priority_ranges", PRIORITY_RANGES_SQL),
+    Migration(5, "cleanup_phase_a", CLEANUP_PHASE_A_SQL),
 )
 
 LATEST_VERSION: int = MIGRATIONS[-1].version

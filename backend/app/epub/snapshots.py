@@ -88,7 +88,15 @@ def chapter_readiness(
         counts.setdefault(row["chapter_id"], {})[row["status"]] = int(row["n"])
 
     items: list[dict[str, Any]] = []
-    totals = {"total": 0, "done": 0, "flagged": 0, "error": 0, "pending": 0, "skipped": 0}
+    totals = {
+        "total": 0,
+        "done": 0,
+        "flagged": 0,
+        "error": 0,
+        "pending": 0,
+        "skipped": 0,
+        "suppressed": 0,
+    }
     for ch in chapters:
         c = counts.get(ch["id"], {})
         total = sum(c.values())
@@ -97,7 +105,13 @@ def chapter_readiness(
         error = c.get("error", 0)
         pending = c.get("pending", 0)
         skipped = c.get("skipped", 0)
-        eligible = pending == 0 and error == 0 and ch["status"] == "done"
+        suppressed = c.get("suppressed", 0)
+        # Suppressed blocks never block an export, and a chapter made only of
+        # suppressed/skipped rows never needs the per-chapter stages to run.
+        processed = done + flagged + skipped + suppressed
+        eligible = pending == 0 and error == 0 and (
+            ch["status"] == "done" or processed == total
+        )
         items.append(
             {
                 "chapter_id": ch["id"],
@@ -109,6 +123,7 @@ def chapter_readiness(
                 "error": error,
                 "pending": pending,
                 "skipped": skipped,
+                "suppressed": suppressed,
                 "eligible": eligible,
             }
         )
@@ -118,6 +133,7 @@ def chapter_readiness(
         totals["error"] += error
         totals["pending"] += pending
         totals["skipped"] += skipped
+        totals["suppressed"] += suppressed
 
     return {
         "book_id": book_id,
@@ -155,6 +171,8 @@ def _manifest(
                 if text is None:
                     text = ERROR_PLACEHOLDER if include_placeholder else ""
                 if row["status"] == "skipped" and not text:
+                    continue
+                if row["status"] == "suppressed":
                     continue
                 pieces.append(text)
             digest = hashlib.sha256("\n".join(pieces).encode("utf-8")).hexdigest()

@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Activity, BookMarked, BookOpen, Library, Moon, Sun } from "lucide-react";
+import { Activity, BookMarked, BookOpen, Eraser, Library, Moon, Sun } from "lucide-react";
 import { apiFetch, Book, SystemStatus } from "./api/client";
+import { CleanupPage } from "./pages/CleanupPage";
 import { GlossaryPage } from "./pages/GlossaryPage";
 import { LibraryPage } from "./pages/LibraryPage";
 import { MonitorPage } from "./pages/MonitorPage";
 import { ReaderPage } from "./pages/ReaderPage";
 
-type Tab = "library" | "monitor" | "glossary" | "reader";
+type Tab = "library" | "monitor" | "glossary" | "cleanup" | "reader";
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<Tab>("library");
@@ -40,7 +41,7 @@ export const App: React.FC = () => {
     return () => clearInterval(timer);
   }, [refreshAll, system?.download_state.active]);
 
-  const handleSelectBook = (bookId: number, goTo?: "monitor" | "glossary" | "reader") => {
+  const handleSelectBook = (bookId: number, goTo?: "monitor" | "glossary" | "cleanup" | "reader") => {
     setSelectedBookId(bookId);
     if (goTo) setTab(goTo);
   };
@@ -74,6 +75,12 @@ export const App: React.FC = () => {
             onClick={() => setTab("glossary")}
           >
             <BookMarked size={15} /> Glossary
+          </button>
+          <button
+            className={`nav-tab ${tab === "cleanup" ? "active" : ""}`}
+            onClick={() => setTab("cleanup")}
+          >
+            <Eraser size={15} /> Cleanup
           </button>
           <button
             className={`nav-tab ${tab === "reader" ? "active" : ""}`}
@@ -133,6 +140,14 @@ export const App: React.FC = () => {
         )}
         {tab === "glossary" && (
           <GlossaryPage
+            books={books}
+            selectedBookId={selectedBookId}
+            onSelectBook={(id) => setSelectedBookId(id)}
+            onError={setErrorMsg}
+          />
+        )}
+        {tab === "cleanup" && (
+          <CleanupPage
             books={books}
             selectedBookId={selectedBookId}
             onSelectBook={(id) => setSelectedBookId(id)}

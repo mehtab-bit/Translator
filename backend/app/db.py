@@ -89,7 +89,7 @@ class Database:
                 """
                 SELECT
                     COUNT(*) AS total_paras,
-                    SUM(CASE WHEN status IN ('done', 'skipped', 'qa_flagged') THEN 1 ELSE 0 END) AS done_paras,
+                    SUM(CASE WHEN status IN ('done', 'skipped', 'qa_flagged', 'suppressed') THEN 1 ELSE 0 END) AS done_paras,
                     SUM(CASE WHEN status = 'qa_flagged' THEN 1 ELSE 0 END) AS flagged_paras,
                     SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_paras
                 FROM paragraphs

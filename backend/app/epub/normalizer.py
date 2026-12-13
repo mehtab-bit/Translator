@@ -41,6 +41,39 @@ def is_watermark_line(text: str, extra_patterns: list[re.Pattern[str]] | None = 
     return False
 
 
+MIN_BODY_CHARS = 12
+
+
+def _all_watermark_patterns(
+    extra_patterns: list[re.Pattern[str]] | None,
+) -> list[re.Pattern[str]]:
+    return [*DEFAULT_WATERMARK_PATTERNS, *(extra_patterns or [])]
+
+
+def strip_watermark_spans(text: str, extra_patterns: list[re.Pattern[str]] | None = None) -> str:
+    """Remove known ad/watermark spans, returning whatever real text is left."""
+    out = text
+    for pat in _all_watermark_patterns(extra_patterns):
+        out = pat.sub(" ", out)
+    return re.sub(r"[ \t]+", " ", out).strip()
+
+
+def is_mostly_watermark(
+    text: str, extra_patterns: list[re.Pattern[str]] | None = None
+) -> bool:
+    """True when a matched block is essentially all ad and safe to drop.
+
+    Scraped books often inject a site URL *inside* a narrative paragraph. Such a
+    block is real content and must not be thrown away; only blocks that keep
+    almost nothing after the ad spans are removed are treated as watermarks.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return False
+    remainder = strip_watermark_spans(stripped, extra_patterns)
+    return len(remainder) < MIN_BODY_CHARS or len(remainder) * 4 < len(stripped)
+
+
 def is_ornamental_divider(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
