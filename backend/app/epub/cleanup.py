@@ -310,9 +310,10 @@ def reclassify(db: Database, book_id: int) -> dict[str, Any]:
             for row in rows:
                 text = row["src_clean_text"] or row["src_text"]
                 from_skip = row["status"] == "skipped"
-                if from_skip and _stays_skipped(text):
-                    continue
-                base_status = "pending" if from_skip else row["status"]
+                keep_skipped = from_skip and _stays_skipped(text)
+                base_status = "pending" if from_skip and not keep_skipped else (
+                    "skipped" if keep_skipped else row["status"]
+                )
                 decision = classify_block(
                     text,
                     position=position_bucket(row["para_index"], total),
@@ -325,7 +326,7 @@ def reclassify(db: Database, book_id: int) -> dict[str, Any]:
                     new_status = "suppressed"
                     state = "user"
                 elif user_choice == "keep":
-                    new_status = "pending" if base_status == "suppressed" else base_status
+                    new_status = "pending" if base_status in ("suppressed", "skipped") else base_status
                     state = "restored"
                 elif decision.suppressed and base_status == "pending":
                     new_status = "suppressed"

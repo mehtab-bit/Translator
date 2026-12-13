@@ -7,6 +7,7 @@ import urllib.parse
 import uuid
 import zipfile
 from collections import defaultdict
+from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -16,9 +17,36 @@ from app.config import EXPORTS_DIR
 from app.db import Database
 from app.epub.inline_tags import restore_inline_html
 from app.epub.parser import local_tag, parse_xhtml_bytes, resolve_node_path
+from app.epub.typography import (
+    DEFAULT_HEADING_FORMAT,
+    apply_typography,
+    format_chapter_title,
+)
 
 _TAGMAP_PREFIX_RE = re.compile(r"^<!--TAGMAP:(\{.*?\})-->")
 _SAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+# One standard centered ornament for every scene break (section 11).
+SCENE_BREAK_HTML = '<p class="scene-break">⁂</p>'
+
+
+@dataclass(frozen=True)
+class ExportStyle:
+    """Export-time formatting inputs that must not be stored in the text."""
+
+    protected: tuple[str, ...] = ()
+    heading_pattern: str = DEFAULT_HEADING_FORMAT
+
+
+def _book_heading_pattern(book: Any) -> str:
+    try:
+        settings = json.loads(book["settings_json"] or "{}")
+    except (TypeError, ValueError):
+        return DEFAULT_HEADING_FORMAT
+    pattern = settings.get("heading_format")
+    if isinstance(pattern, str) and "{n}" in pattern:
+        return pattern
+    return DEFAULT_HEADING_FORMAT
 
 HORIZONTAL_OVERRIDE_CSS = """
 html, body {
@@ -124,6 +152,21 @@ def export_book_epub(
                 "SELECT * FROM paragraphs WHERE book_id = ? ORDER BY chapter_id ASC, para_index ASC",
                 (book_id,),
             ).fetchall()
+        protected_terms = tuple(
+            row["en_term"]
+            for row in conn.execute(
+                """
+                SELECT en_term FROM glossary
+                WHERE book_id = ? AND en_term IS NOT NULL AND TRIM(en_term) != ''
+                """,
+                (book_id,),
+            ).fetchall()
+        )
+
+    style = ExportStyle(
+        protected=protected_terms,
+        heading_pattern=_book_heading_pattern(book),
+    )
 
     base_title = book["title_en"] or book["title_src"] or f"book_{book_id}"
     suffix = "preserved" if mode == "preserve" else "clean"
@@ -132,9 +175,11 @@ def export_book_epub(
 
     if mode == "clean":
         return _export_clean_epub3(
-            book, chapters, paras, out_path, include_untranslated, error_placeholder
+            book, chapters, paras, out_path, include_untranslated, error_placeholder, style
         )
-    return _export_structure_preserving(book, chapters, paras, out_path, include_untranslated)
+    return _export_structure_preserving(
+        book, chapters, paras, out_path, include_untranslated, style
+    )
 
 
 def _export_structure_preserving(
@@ -143,7 +188,9 @@ def _export_structure_preserving(
     paras: list[Any],
     out_path: Path,
     include_untranslated: bool,
+    style: ExportStyle | None = None,
 ) -> Path:
+    style = style or ExportStyle()
     src_epub = Path(book["epub_path"])
     if not src_epub.exists():
         raise FileNotFoundError(f"Source EPUB missing: {src_epub}")
@@ -155,10 +202,14 @@ def _export_structure_preserving(
 
     # Map spine_href -> first translated chapter title for TOC patching
     chapter_title_by_href: dict[str, str] = {}
+    chapter_by_href: dict[str, Any] = {}
     for ch in chapters:
         t = ch["title_en"] or ch["title_src"]
-        if t and ch["spine_href"] not in chapter_title_by_href:
-            chapter_title_by_href[ch["spine_href"]] = t
+        if ch["spine_href"] not in chapter_title_by_href:
+            chapter_by_href[ch["spine_href"]] = ch
+            chapter_title_by_href[ch["spine_href"]] = format_chapter_title(
+                ch["chapter_index"], t, style.heading_pattern
+            )
 
     opf_path = book["opf_path"]
     opf_dir = posixpath.dirname(opf_path)
@@ -250,6 +301,7 @@ def _export_structure_preserving(
             if name in by_spine:
                 doc_root = parse_xhtml_bytes(raw)
                 node_groups = by_spine[name]
+                heading_seen = False
 
                 for node_path, rows in node_groups.items():
                     target_el = resolve_node_path(doc_root, node_path)
@@ -270,6 +322,16 @@ def _export_structure_preserving(
                             if parent is not None:
                                 parent.remove(target_el)
                             continue
+                        if not heading_seen and (row["block_class"] or "") == "heading":
+                            heading_seen = True
+                            chapter = chapter_by_href.get(name)
+                            txt = format_chapter_title(
+                                chapter["chapter_index"] if chapter else None,
+                                txt or (chapter["title_en"] if chapter else None),
+                                style.heading_pattern,
+                            )
+                        else:
+                            txt = apply_typography(txt, protect=style.protected) or ""
                         inner = restore_inline_html(txt, _extract_tag_map(row["raw_html"]))
                         _set_element_inner_xhtml(target_el, inner)
                     else:
@@ -283,6 +345,7 @@ def _export_structure_preserving(
                                 txt = row["src_text"] if include_untranslated else ""
                             if txt == "" and row["status"] in ("skipped", "suppressed"):
                                 continue
+                            txt = apply_typography(txt, protect=style.protected) or ""
                             p_el = etree.SubElement(target_el, "p")
                             inner = restore_inline_html(txt, _extract_tag_map(row["raw_html"]))
                             _set_element_inner_xhtml(p_el, inner)
@@ -325,6 +388,13 @@ p.divider {
     margin: 1.5em 0;
     opacity: 0.7;
 }
+p.scene-break {
+    text-align: center;
+    text-indent: 0;
+    margin: 1.6em 0;
+    letter-spacing: 0.5em;
+    opacity: 0.75;
+}
 """
 
 
@@ -335,7 +405,9 @@ def _export_clean_epub3(
     out_path: Path,
     include_untranslated: bool,
     error_placeholder: str | None = None,
+    style: ExportStyle | None = None,
 ) -> Path:
+    style = style or ExportStyle()
     paras_by_ch: dict[int, list[Any]] = defaultdict(list)
     for p in paras:
         paras_by_ch[p["chapter_id"]].append(p)
@@ -364,12 +436,37 @@ def _export_clean_epub3(
         except Exception:
             pass
 
-    selected_chapters: list[tuple[Any, list[str]]] = []
+    selected_chapters: list[tuple[Any, str, list[str]]] = []
     for ch in chapters:
         ch_paras = paras_by_ch.get(ch["id"], [])
+        heading_rows = [p for p in ch_paras if (p["block_class"] or "") == "heading"]
+        heading_ids = {p["id"] for p in heading_rows}
+
+        # A chapter heading is rendered once, as <h2>; the matching heading
+        # paragraph is not repeated in the body. The chapter's own translated
+        # title wins over the paragraph text.
+        title_text = ch["title_en"] or ch["title_src"]
+        if not ch["title_en"] and heading_rows:
+            first = heading_rows[0]
+            translated = Database.effective_translation(first)
+            if translated and first["status"] not in ("skipped", "suppressed"):
+                title_text = translated
+        display_title = format_chapter_title(
+            ch["chapter_index"], title_text, style.heading_pattern
+        )
+
         rendered_ps: list[str] = []
         has_translated = False
+        last_was_break = False
         for p in ch_paras:
+            if p["id"] in heading_ids:
+                continue
+            block_class = p["block_class"] or "body"
+            if block_class == "scene_break" and p["status"] in ("skipped", "suppressed"):
+                if not last_was_break:
+                    rendered_ps.append(SCENE_BREAK_HTML)
+                    last_was_break = True
+                continue
             txt = Database.effective_translation(p)
             if txt is None and p["status"] in ("skipped", "suppressed"):
                 # Suppressed watermarks/dividers never surface in an export,
@@ -384,14 +481,15 @@ def _export_clean_epub3(
                     continue
                 else:
                     txt = p["src_text"]
-            if txt == "" and p["status"] in ("skipped", "suppressed"):
+            txt = apply_typography(txt, protect=style.protected) or ""
+            if not txt.strip():
                 continue
+            last_was_break = False
             inner = restore_inline_html(txt, _extract_tag_map(p["raw_html"]))
-            cls = ' class="divider"' if p["status"] == "skipped" else ""
-            rendered_ps.append(f"<p{cls}>{inner}</p>")
+            rendered_ps.append(f"<p>{inner}</p>")
 
         if rendered_ps and (has_translated or include_untranslated):
-            selected_chapters.append((ch, rendered_ps))
+            selected_chapters.append((ch, display_title, rendered_ps))
 
     with zipfile.ZipFile(out_path, "w") as zout:
         zout.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
@@ -423,9 +521,8 @@ def _export_clean_epub3(
                 f'<item id="cover-img" href="{cover_href}" media-type="{cover_mime}" properties="cover-image"/>'
             )
 
-        for idx, (ch, rendered_ps) in enumerate(selected_chapters, start=1):
+        for idx, (ch, ch_title, rendered_ps) in enumerate(selected_chapters, start=1):
             ch_file = f"text/ch_{idx:04d}.xhtml"
-            ch_title = ch["title_en"] or ch["title_src"] or f"Chapter {idx}"
             body_html = "\n".join(rendered_ps)
             xhtml = (
                 '<?xml version="1.0" encoding="utf-8"?>\n'
