@@ -75,7 +75,7 @@ def chapter_readiness(
         placeholders = ",".join("?" for _ in chapter_ids)
         rows = conn.execute(
             f"""
-            SELECT chapter_id, status, COUNT(*) AS n
+            SELECT chapter_id, status, COUNT(*) AS n, SUM(stale) AS stale_n
             FROM paragraphs
             WHERE chapter_id IN ({placeholders})
             GROUP BY chapter_id, status
@@ -84,8 +84,12 @@ def chapter_readiness(
         ).fetchall()
 
     counts: dict[int, dict[str, int]] = {}
+    stale_counts: dict[int, int] = {}
     for row in rows:
         counts.setdefault(row["chapter_id"], {})[row["status"]] = int(row["n"])
+        stale_counts[row["chapter_id"]] = stale_counts.get(row["chapter_id"], 0) + int(
+            row["stale_n"] or 0
+        )
 
     items: list[dict[str, Any]] = []
     totals = {
@@ -96,6 +100,7 @@ def chapter_readiness(
         "pending": 0,
         "skipped": 0,
         "suppressed": 0,
+        "stale": 0,
     }
     for ch in chapters:
         c = counts.get(ch["id"], {})
@@ -106,6 +111,7 @@ def chapter_readiness(
         pending = c.get("pending", 0)
         skipped = c.get("skipped", 0)
         suppressed = c.get("suppressed", 0)
+        stale = stale_counts.get(ch["id"], 0)
         # Suppressed blocks never block an export, and a chapter made only of
         # suppressed/skipped rows never needs the per-chapter stages to run.
         processed = done + flagged + skipped + suppressed
@@ -124,6 +130,7 @@ def chapter_readiness(
                 "pending": pending,
                 "skipped": skipped,
                 "suppressed": suppressed,
+                "stale": stale,
                 "eligible": eligible,
             }
         )
@@ -134,6 +141,7 @@ def chapter_readiness(
         totals["pending"] += pending
         totals["skipped"] += skipped
         totals["suppressed"] += suppressed
+        totals["stale"] += stale
 
     return {
         "book_id": book_id,
@@ -222,6 +230,12 @@ def build_snapshot(
             f"{readiness['totals']['error']} paragraph(s) in this range have no translation",
             readiness,
         )
+    if kind == "final" and readiness["totals"].get("stale"):
+        raise SnapshotBlocked(
+            f"{readiness['totals']['stale']} paragraph(s) in this range are stale after a "
+            "glossary change; let the revision pass finish before the final export",
+            readiness,
+        )
 
     with db.read_conn() as conn:
         book = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
@@ -304,7 +318,7 @@ def build_snapshot(
                 file_sha,
                 file_size,
                 PIPELINE_REV,
-                0,
+                int(book["glossary_rev"] or 0),
                 settings.get("profile") or settings.get("model_name"),
                 json.dumps(manifest, ensure_ascii=False),
             ),

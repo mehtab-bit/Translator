@@ -14,7 +14,9 @@ export interface Book {
   progress_pct: number;
   qa_flagged_count: number;
   error_count: number;
+  stale_count: number;
   glossary_count: number;
+  glossary_rev: number;
   settings: {
     model_name?: string;
     profile?: string;
@@ -23,6 +25,7 @@ export interface Book {
     consistency_enabled?: boolean;
     max_batch_src_tokens?: number;
     max_batch_paras?: number;
+    style?: GlossaryStyle;
   };
 }
 
@@ -105,6 +108,67 @@ export interface GlossaryTerm {
   notes: string;
   locked: number;
   occurrences: number;
+  rev: number;
+  speech_style: string | null;
+  relationships: string;
+  name_variants: string;
+}
+
+export interface GlossaryStyle {
+  honorific_policy: "keep" | "localize" | "drop" | string;
+  term_treatment: "keep" | "translate" | "explain" | string;
+  spelling: "US" | "UK" | string;
+  name_order: "western" | "original" | string;
+}
+
+export interface GlossaryRevisionEntry {
+  rev: number;
+  action: "create" | "update" | "delete" | string;
+  field: string;
+  old_value: string | null;
+  new_value: string | null;
+  src_term: string;
+  created_at: string;
+}
+
+export interface GlossaryRevisionHistory {
+  book_id: number;
+  glossary_rev: number;
+  entries: GlossaryRevisionEntry[];
+}
+
+export interface RevisionAffected {
+  paragraph_id: number;
+  chapter_id: number;
+  chapter_index: number;
+  para_index: number;
+  status: string;
+  src: string;
+  current: string;
+  terms: string[];
+  kind: "cosmetic" | "semantic" | string;
+}
+
+export interface RevisionPlan {
+  book_id: number;
+  glossary_rev: number;
+  since_rev: number;
+  changed_terms: {
+    glossary_id: number | null;
+    src_term: string;
+    en_term: string | null;
+    kind: string;
+    changes: { field: string; old_value: string | null; new_value: string | null; kind: string }[];
+  }[];
+  affected: RevisionAffected[];
+  affected_count: number;
+  cosmetic_count: number;
+  semantic_count: number;
+  capped: boolean;
+  limit: number;
+  can_apply: boolean;
+  renamed?: number;
+  marked_stale?: number;
 }
 
 export interface ChapterItem {
@@ -141,6 +205,7 @@ export interface ExportChapterReadiness {
   error: number;
   pending: number;
   skipped: number;
+  stale?: number;
   eligible: boolean;
 }
 
@@ -156,6 +221,7 @@ export interface ExportReadiness {
     error: number;
     pending: number;
     skipped: number;
+    stale?: number;
   };
   eligible: boolean;
 }

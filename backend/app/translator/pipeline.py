@@ -10,10 +10,16 @@ from app.config import (
     DB_BACKUP_EVERY_BATCHES,
     MAX_CONSECUTIVE_BATCH_FAILURES,
     MAX_PARAGRAPH_RETRIES,
+    PIPELINE_REV,
     BookTranslationDefaults,
 )
 from app.db import Database
 from app.epub.inline_tags import strip_inline_markers
+from app.glossary_revisions import (
+    normalize_style,
+    save_paragraph_revision,
+    style_instructions,
+)
 from app.llm.client import (
     CONSISTENCY_JSON_SCHEMA,
     CRITIC_JSON_SCHEMA,
@@ -211,7 +217,10 @@ class TranslationWorker:
         with self.db.read_conn() as conn:
             rows = conn.execute(
                 """
-                SELECT src_term, en_term, category, gender_pronoun, notes, locked
+                SELECT src_term, en_term, category, gender_pronoun, notes, locked,
+                       COALESCE(speech_style, '') AS speech_style,
+                       COALESCE(relationships, '') AS relationships,
+                       COALESCE(name_variants, '') AS name_variants
                 FROM glossary
                 WHERE book_id = ?
                 ORDER BY length(src_term) DESC
@@ -220,7 +229,10 @@ class TranslationWorker:
             ).fetchall()
         matched: list[dict[str, Any]] = []
         for r in rows:
-            if r["src_term"] in combined:
+            forms = [r["src_term"]] + [
+                v.strip() for v in r["name_variants"].split(",") if v.strip()
+            ]
+            if any(form and form in combined for form in forms):
                 matched.append(dict(r))
                 if len(matched) >= limit:
                     break
@@ -269,6 +281,7 @@ class TranslationWorker:
         max_output_tokens: int = 2400,
         glossary_limit: int = 35,
         critic_enabled: bool = True,
+        style_sheet: str | None = None,
     ) -> tuple[list[dict[str, Any]], float]:
         batch_items = [{"id": r["id"], "text": r["src_clean_text"]} for r in batch_rows]
         matched_glossary = self._match_glossary(
@@ -282,6 +295,7 @@ class TranslationWorker:
             prev_context=prev_context,
             rolling_summary=chapter["rolling_summary"] or "",
             chapter_title_src=chapter["title_en"] or chapter["title_src"],
+            style_sheet=style_sheet,
         )
 
         temps = self._temperature_ladder(book)
@@ -329,6 +343,7 @@ class TranslationWorker:
                         max_output_tokens=max_output_tokens,
                         glossary_limit=glossary_limit,
                         critic_enabled=critic_enabled,
+                        style_sheet=style_sheet,
                     )
                     split_results.extend(sub_res)
                     total_tps = sub_tps or total_tps
@@ -654,6 +669,7 @@ class TranslationWorker:
             llm = await self._ensure_llm(book)
             settings = self.db.parse_json_field(book["settings_json"], {})
             polish_enabled = bool(settings.get("polish_enabled", defaults.polish_enabled))
+            style_sheet = style_instructions(normalize_style(book))
             summary_chapter_id: int | None = None
             summary_buffer: list[str] = []
             summary_pending = 0
@@ -701,11 +717,14 @@ class TranslationWorker:
                     # Next pending paragraph determines the current chapter.
                     # A priority range (M4) raises priority_rank so a later
                     # range jumps the queue; everything else stays in order.
+                    # Paragraphs flagged `stale` by a glossary revision are
+                    # re-translated only after all ordinary work is done.
                     next_p = conn.execute(
                         """
                         SELECT chapter_id, priority_rank FROM paragraphs
-                        WHERE book_id = ? AND status = 'pending'
-                        ORDER BY priority_rank DESC, chapter_id ASC, para_index ASC
+                        WHERE book_id = ? AND (status = 'pending' OR stale = 1)
+                        ORDER BY (stale = 1) ASC, priority_rank DESC,
+                                 chapter_id ASC, para_index ASC
                         LIMIT 1
                         """,
                         (book_id,),
@@ -749,8 +768,8 @@ class TranslationWorker:
                         for r in conn.execute(
                             """
                             SELECT * FROM paragraphs
-                            WHERE chapter_id = ? AND status = 'pending'
-                            ORDER BY para_index ASC
+                            WHERE chapter_id = ? AND (status = 'pending' OR stale = 1)
+                            ORDER BY (stale = 1) ASC, para_index ASC
                             LIMIT ?
                             """,
                             (ch_id, max_paras),
@@ -796,6 +815,7 @@ class TranslationWorker:
                     max_output_tokens=max_output_tokens,
                     glossary_limit=glossary_limit,
                     critic_enabled=critic_enabled,
+                    style_sheet=style_sheet,
                 )
                 if tps > 0:
                     self.last_tps = tps
@@ -832,27 +852,66 @@ class TranslationWorker:
                     continue
                 self._consecutive_batch_failures = 0
 
+                batch_stale = {row["id"]: bool(row.get("stale")) for row in batch}
                 with self.db.write_conn() as wconn:
                     wconn.execute("UPDATE chapters SET status = 'in_progress' WHERE id = ?", (ch_id,))
+                    rev_row = wconn.execute(
+                        "SELECT glossary_rev FROM books WHERE id = ?", (book_id,)
+                    ).fetchone()
+                    book_rev = int(rev_row["glossary_rev"]) if rev_row else 0
                     for res in results:
+                        was_stale = batch_stale.get(res["id"], False)
+                        previous = wconn.execute(
+                            """
+                            SELECT COALESCE(manual_override, polish_text, trans_text) AS eff,
+                                   status AS prev_status
+                            FROM paragraphs WHERE id = ?
+                            """,
+                            (res["id"],),
+                        ).fetchone()
+                        failed = res["status"] == "error"
+                        if not failed and previous and previous["eff"]:
+                            # Phase D: keep the outgoing text so a revision can
+                            # be undone. First translations have none.
+                            save_paragraph_revision(
+                                wconn,
+                                res["id"],
+                                book_id,
+                                previous["eff"],
+                                "revision" if was_stale else "retranslation",
+                                book_rev,
+                            )
+                        # A failed revision must not destroy a good existing
+                        # translation: keep its status and leave it stale.
+                        keep_old = failed and was_stale and previous is not None
+                        status_value = previous["prev_status"] if keep_old else res["status"]
                         wconn.execute(
                             """
                             UPDATE paragraphs
                             SET trans_text = COALESCE(NULLIF(?, ''), trans_text),
-                                polish_text = ?,
+                                polish_text = CASE WHEN ? = 1 THEN polish_text ELSE ? END,
                                 status = ?, qa_flags_json = ?, retry_count = retry_count + ?,
                                 tokens_out = ?,
+                                stale = CASE WHEN ? = 1 THEN stale ELSE 0 END,
+                                glossary_rev_used = CASE WHEN ? = 1 THEN glossary_rev_used ELSE ? END,
+                                pipeline_rev = CASE WHEN ? = 1 THEN pipeline_rev ELSE ? END,
                                 out_of_order = CASE WHEN priority_rank > 0 THEN 1 ELSE out_of_order END,
                                 updated_at = datetime('now')
                             WHERE id = ?
                             """,
                             (
                                 res["en_text"],
+                                int(keep_old),
                                 res["polish_text"],
-                                res["status"],
+                                status_value,
                                 json.dumps(res["qa_flags"]),
                                 res["retry_count"],
                                 res["tokens_out"],
+                                int(keep_old),
+                                int(keep_old),
+                                book_rev,
+                                int(keep_old),
+                                PIPELINE_REV,
                                 res["id"],
                             ),
                         )
@@ -874,9 +933,12 @@ class TranslationWorker:
                             (book_id, f"Requeued {requeued} failed paragraph(s) for retry."),
                         )
 
-                    # Mark chapter done if no pending left in it
+                    # Mark chapter done if no pending or stale work is left in it
                     rem = wconn.execute(
-                        "SELECT COUNT(*) AS cnt FROM paragraphs WHERE chapter_id = ? AND status = 'pending'",
+                        """
+                        SELECT COUNT(*) AS cnt FROM paragraphs
+                        WHERE chapter_id = ? AND (status = 'pending' OR stale = 1)
+                        """,
                         (ch_id,),
                     ).fetchone()["cnt"]
                     chapter_finished = rem == 0

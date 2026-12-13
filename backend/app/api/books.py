@@ -74,6 +74,7 @@ def list_books() -> list[dict[str, Any]]:
             SELECT b.*,
                 (SELECT COUNT(*) FROM paragraphs p WHERE p.book_id = b.id AND p.status = 'qa_flagged') AS qa_flagged_count,
                 (SELECT COUNT(*) FROM paragraphs p WHERE p.book_id = b.id AND p.status = 'error') AS error_count,
+                (SELECT COUNT(*) FROM paragraphs p WHERE p.book_id = b.id AND p.stale = 1) AS stale_count,
                 (SELECT COUNT(*) FROM glossary g WHERE g.book_id = b.id) AS glossary_count
             FROM books b
             ORDER BY b.updated_at DESC, b.id DESC

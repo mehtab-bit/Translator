@@ -330,12 +330,65 @@ CREATE INDEX IF NOT EXISTS idx_cleanup_decisions_book
 """
 
 
+# Migration 6: glossary revisions. A book carries one monotonically increasing
+# `glossary_rev`; every user edit bumps it and records what changed in
+# `glossary_revisions`, which is what Phase D diffs against. Paragraphs remember
+# the revision they were translated under and can be flagged `stale` (a flag,
+# not a status) for selective re-translation.
+GLOSSARY_REVISIONS_SQL = """
+ALTER TABLE books ADD COLUMN glossary_rev INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE glossary ADD COLUMN rev INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE glossary ADD COLUMN speech_style TEXT;
+ALTER TABLE glossary ADD COLUMN relationships TEXT NOT NULL DEFAULT '';
+ALTER TABLE glossary ADD COLUMN name_variants TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE paragraphs ADD COLUMN glossary_rev_used INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE paragraphs ADD COLUMN pipeline_rev TEXT NOT NULL DEFAULT '';
+ALTER TABLE paragraphs ADD COLUMN stale INTEGER NOT NULL DEFAULT 0;
+
+CREATE INDEX IF NOT EXISTS idx_paras_stale
+    ON paragraphs(book_id, stale, chapter_id, para_index);
+
+CREATE TABLE IF NOT EXISTS glossary_revisions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id         INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    glossary_id     INTEGER,
+    rev             INTEGER NOT NULL,
+    action          TEXT NOT NULL CHECK (action IN ('create', 'update', 'delete')),
+    field           TEXT NOT NULL DEFAULT '',
+    old_value       TEXT,
+    new_value       TEXT,
+    src_term        TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_glossary_revisions_book
+    ON glossary_revisions(book_id, rev);
+
+CREATE TABLE IF NOT EXISTS paragraph_revisions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    paragraph_id    INTEGER NOT NULL REFERENCES paragraphs(id) ON DELETE CASCADE,
+    book_id         INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    rev             INTEGER NOT NULL,
+    text            TEXT,
+    stage           TEXT NOT NULL,
+    glossary_rev    INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_paragraph_revisions_para
+    ON paragraph_revisions(paragraph_id, rev DESC);
+"""
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline", BASELINE_SQL),
     Migration(2, "glossary_source", GLOSSARY_SOURCE_SQL),
     Migration(3, "export_snapshots", EXPORT_SNAPSHOTS_SQL),
     Migration(4, "priority_ranges", PRIORITY_RANGES_SQL),
     Migration(5, "cleanup_phase_a", CLEANUP_PHASE_A_SQL),
+    Migration(6, "glossary_revisions", GLOSSARY_REVISIONS_SQL),
 )
 
 LATEST_VERSION: int = MIGRATIONS[-1].version

@@ -1,6 +1,13 @@
 import React, { useEffect, useState } from "react";
-import { Lock, Plus, Sparkles, Trash2, Unlock } from "lucide-react";
-import { apiFetch, Book, GlossaryTerm } from "../api/client";
+import { GitBranch, Lock, Plus, Sparkles, Trash2, Unlock } from "lucide-react";
+import {
+  apiFetch,
+  Book,
+  GlossaryRevisionHistory,
+  GlossaryStyle,
+  GlossaryTerm,
+  RevisionPlan,
+} from "../api/client";
 
 interface Props {
   books: Book[];
@@ -8,6 +15,45 @@ interface Props {
   onSelectBook: (id: number) => void;
   onError: (msg: string) => void;
 }
+
+const SPEECH_STYLES = ["neutral", "formal", "rough", "archaic", "playful"];
+
+const STYLE_OPTIONS: { key: keyof GlossaryStyle; label: string; values: { value: string; label: string }[] }[] = [
+  {
+    key: "honorific_policy",
+    label: "Honorifics",
+    values: [
+      { value: "keep", label: "Keep (-san, -sama)" },
+      { value: "localize", label: "Localize (Mr./Lord)" },
+      { value: "drop", label: "Drop" },
+    ],
+  },
+  {
+    key: "term_treatment",
+    label: "Cultivation / game terms",
+    values: [
+      { value: "keep", label: "Keep glossary terms" },
+      { value: "translate", label: "Translate descriptively" },
+      { value: "explain", label: "Keep + explain in context" },
+    ],
+  },
+  {
+    key: "spelling",
+    label: "Spelling",
+    values: [
+      { value: "US", label: "US English" },
+      { value: "UK", label: "UK English" },
+    ],
+  },
+  {
+    key: "name_order",
+    label: "Name order",
+    values: [
+      { value: "western", label: "Western (given first)" },
+      { value: "original", label: "Original (family first)" },
+    ],
+  },
+];
 
 export const GlossaryPage: React.FC<Props> = ({
   books,
@@ -22,6 +68,15 @@ export const GlossaryPage: React.FC<Props> = ({
   const [search, setSearch] = useState("");
   const [scouting, setScouting] = useState(false);
 
+  const [glossaryRev, setGlossaryRev] = useState(0);
+  const [style, setStyle] = useState<GlossaryStyle | null>(null);
+  const [savingStyle, setSavingStyle] = useState(false);
+  const [history, setHistory] = useState<GlossaryRevisionHistory | null>(null);
+
+  const [sinceRev, setSinceRev] = useState<number | null>(null);
+  const [plan, setPlan] = useState<RevisionPlan | null>(null);
+  const [planLoading, setPlanLoading] = useState(false);
+
   const [newSrc, setNewSrc] = useState("");
   const [newEn, setNewEn] = useState("");
   const [newCat, setNewCat] = useState("character");
@@ -32,15 +87,35 @@ export const GlossaryPage: React.FC<Props> = ({
     const params = new URLSearchParams();
     if (category) params.set("category", category);
     if (search.trim()) params.set("q", search.trim());
-    const data = await apiFetch<{ terms: GlossaryTerm[]; ruby_hints: unknown[] }>(
-      `/api/glossary/${bookId}?${params.toString()}`
-    );
+    const data = await apiFetch<{
+      terms: GlossaryTerm[];
+      ruby_hints: unknown[];
+      glossary_rev: number;
+      style: GlossaryStyle;
+    }>(`/api/glossary/${bookId}?${params.toString()}`);
     setTerms(data.terms);
     setRubyCount(data.ruby_hints.length);
+    setGlossaryRev(data.glossary_rev);
+    setStyle(data.style);
+    setSinceRev((current) => (current === null ? data.glossary_rev : current));
+  };
+
+  const loadHistory = async () => {
+    if (!bookId) return;
+    const data = await apiFetch<GlossaryRevisionHistory>(
+      `/api/glossary/${bookId}/revisions?limit=50`
+    );
+    setHistory(data);
   };
 
   useEffect(() => {
+    setSinceRev(null);
+    setPlan(null);
+  }, [bookId]);
+
+  useEffect(() => {
     loadGlossary().catch((e) => onError(e.message));
+    loadHistory().catch(() => undefined);
   }, [bookId, category, search]);
 
   const handleAdd = async (e: React.FormEvent) => {
@@ -61,6 +136,7 @@ export const GlossaryPage: React.FC<Props> = ({
       setNewSrc("");
       setNewEn("");
       await loadGlossary();
+      await loadHistory();
     } catch (err: unknown) {
       onError(err instanceof Error ? err.message : "Failed to add term");
     }
@@ -74,8 +150,65 @@ export const GlossaryPage: React.FC<Props> = ({
         body: JSON.stringify(patch),
       });
       await loadGlossary();
+      await loadHistory();
     } catch (err: unknown) {
       onError(err instanceof Error ? err.message : "Update failed");
+    }
+  };
+
+  const handleStyleChange = async (key: keyof GlossaryStyle, value: string) => {
+    if (!bookId) return;
+    setSavingStyle(true);
+    try {
+      const data = await apiFetch<{ style: GlossaryStyle }>(`/api/glossary/${bookId}/style`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ [key]: value }),
+      });
+      setStyle(data.style);
+    } catch (err: unknown) {
+      onError(err instanceof Error ? err.message : "Failed to save style sheet");
+    } finally {
+      setSavingStyle(false);
+    }
+  };
+
+  const previewRevision = async () => {
+    if (!bookId) return;
+    setPlanLoading(true);
+    try {
+      const query = new URLSearchParams({
+        since_rev: String(sinceRev ?? 0),
+        limit: "200",
+      });
+      const data = await apiFetch<RevisionPlan>(
+        `/api/glossary/${bookId}/revision-plan?${query.toString()}`
+      );
+      setPlan(data);
+    } catch (err: unknown) {
+      onError(err instanceof Error ? err.message : "Failed to build revision preview");
+    } finally {
+      setPlanLoading(false);
+    }
+  };
+
+  const applyRevision = async (mode: "cosmetic" | "all") => {
+    if (!bookId) return;
+    setPlanLoading(true);
+    try {
+      const data = await apiFetch<RevisionPlan>(`/api/glossary/${bookId}/revision`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ since_rev: sinceRev ?? 0, limit: 200, mode }),
+      });
+      setPlan(data);
+      setSinceRev(data.glossary_rev);
+      await loadGlossary();
+      await loadHistory();
+    } catch (err: unknown) {
+      onError(err instanceof Error ? err.message : "Revision run failed");
+    } finally {
+      setPlanLoading(false);
     }
   };
 
@@ -89,6 +222,7 @@ export const GlossaryPage: React.FC<Props> = ({
         body: JSON.stringify({ chapter_start: chapterStart, chapter_end: chapterEnd }),
       });
       await loadGlossary();
+      await loadHistory();
     } catch (err: unknown) {
       onError(err instanceof Error ? err.message : "Entity scout failed");
     } finally {
@@ -133,6 +267,9 @@ export const GlossaryPage: React.FC<Props> = ({
           </div>
 
           <div className="row-flex">
+            <span className="badge" title="Every glossary edit increases this number">
+              glossary rev {glossaryRev}
+            </span>
             {rubyCount > 0 && <span className="badge">{rubyCount} furigana hints harvested</span>}
             <button
               className="btn btn-primary btn-sm"
@@ -188,6 +325,161 @@ export const GlossaryPage: React.FC<Props> = ({
         </form>
       </div>
 
+      <div className="card">
+        <div className="row-flex" style={{ justifyContent: "space-between" }}>
+          <strong>Style sheet</strong>
+          <span className="muted">Applies to every future translation batch</span>
+        </div>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+            gap: 12,
+            marginTop: 12,
+          }}
+        >
+          {STYLE_OPTIONS.map((option) => (
+            <label key={option.key} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <span className="muted" style={{ fontSize: 12 }}>
+                {option.label}
+              </span>
+              <select
+                value={style?.[option.key] ?? ""}
+                disabled={savingStyle}
+                onChange={(e) => handleStyleChange(option.key, e.target.value)}
+              >
+                {option.values.map((value) => (
+                  <option key={value.value} value={value.value}>
+                    {value.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ))}
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="row-flex" style={{ justifyContent: "space-between" }}>
+          <div className="row-flex">
+            <GitBranch size={16} />
+            <strong>Apply glossary changes to earlier chapters</strong>
+          </div>
+          <span className="muted">since revision {sinceRev ?? glossaryRev}</span>
+        </div>
+
+        <div className="row-flex" style={{ marginTop: 10 }}>
+          <button className="btn btn-sm" disabled={planLoading} onClick={previewRevision}>
+            {planLoading ? "Working..." : "Preview changes"}
+          </button>
+          {plan && (
+            <>
+              <span className="badge">{plan.affected_count} paragraphs affected</span>
+              <span className="badge">{plan.cosmetic_count} cosmetic</span>
+              <span className="badge">{plan.semantic_count} need re-translation</span>
+              {plan.capped && <span className="badge">capped at {plan.limit}</span>}
+            </>
+          )}
+        </div>
+
+        {plan && plan.changed_terms.length > 0 && (
+          <div style={{ marginTop: 12 }}>
+            <div className="muted" style={{ marginBottom: 6 }}>
+              Changed terms:{" "}
+              {plan.changed_terms
+                .slice(0, 12)
+                .map((t) => t.src_term)
+                .join(", ")}
+              {plan.changed_terms.length > 12 ? " …" : ""}
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Chapter</th>
+                    <th>Source</th>
+                    <th>Current English</th>
+                    <th>Terms</th>
+                    <th>Kind</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {plan.affected.slice(0, 6).map((item) => (
+                    <tr key={item.paragraph_id}>
+                      <td className="muted">
+                        {item.chapter_index}:{item.para_index}
+                      </td>
+                      <td>{item.src}</td>
+                      <td>{item.current}</td>
+                      <td className="muted">{item.terms.join(", ")}</td>
+                      <td>
+                        <span className={item.kind === "semantic" ? "badge" : "muted"}>
+                          {item.kind}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="row-flex" style={{ marginTop: 10 }}>
+              <button
+                className="btn btn-sm"
+                disabled={planLoading || plan.cosmetic_count === 0}
+                onClick={() => applyRevision("cosmetic")}
+                title="Rename safe spelling variants only; nothing is re-translated"
+              >
+                Apply cosmetic renames
+              </button>
+              <button
+                className="btn btn-primary btn-sm"
+                disabled={planLoading}
+                onClick={() => applyRevision("all")}
+                title="Rename safe variants and queue semantic changes for re-translation"
+              >
+                Apply and mark stale
+              </button>
+              {plan.renamed !== undefined && (
+                <span className="muted">
+                  last run: {plan.renamed} renamed, {plan.marked_stale ?? 0} stale
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {history && history.entries.length > 0 && (
+          <details style={{ marginTop: 12 }}>
+            <summary className="muted">Revision history ({history.entries.length})</summary>
+            <div className="table-wrap" style={{ marginTop: 8 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Rev</th>
+                    <th>Term</th>
+                    <th>Change</th>
+                    <th>When</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.entries.slice(0, 20).map((entry, index) => (
+                    <tr key={`${entry.rev}-${index}`}>
+                      <td>{entry.rev}</td>
+                      <td>{entry.src_term}</td>
+                      <td className="muted">
+                        {entry.action === "delete" ? "deleted" : entry.field}:{" "}
+                        {entry.old_value || "—"} → {entry.new_value || "—"}
+                      </td>
+                      <td className="muted">{entry.created_at}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </details>
+        )}
+      </div>
+
       <div className="card table-wrap">
         <table>
           <thead>
@@ -197,6 +489,7 @@ export const GlossaryPage: React.FC<Props> = ({
               <th>English</th>
               <th>Category</th>
               <th>Pronoun</th>
+              <th>Character sheet</th>
               <th>Lock</th>
               <th></th>
             </tr>
@@ -246,6 +539,41 @@ export const GlossaryPage: React.FC<Props> = ({
                   </select>
                 </td>
                 <td>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 200 }}>
+                    <input
+                      placeholder="Name variants (comma separated)"
+                      defaultValue={t.name_variants}
+                      onBlur={(e) => {
+                        if (e.target.value.trim() !== t.name_variants) {
+                          handlePatch(t.id, { name_variants: e.target.value.trim() });
+                        }
+                      }}
+                    />
+                    <select
+                      value={t.speech_style || ""}
+                      onChange={(e) =>
+                        handlePatch(t.id, { speech_style: e.target.value || null })
+                      }
+                    >
+                      <option value="">Speech style (optional)</option>
+                      {SPEECH_STYLES.map((styleName) => (
+                        <option key={styleName} value={styleName}>
+                          {styleName}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      placeholder="Relationships"
+                      defaultValue={t.relationships}
+                      onBlur={(e) => {
+                        if (e.target.value.trim() !== t.relationships) {
+                          handlePatch(t.id, { relationships: e.target.value.trim() });
+                        }
+                      }}
+                    />
+                  </div>
+                </td>
+                <td title={`revision ${t.rev}`}>
                   <button
                     className="btn btn-sm"
                     onClick={() => handlePatch(t.id, { locked: !t.locked })}
@@ -258,7 +586,12 @@ export const GlossaryPage: React.FC<Props> = ({
                   <button
                     className="btn btn-sm btn-danger"
                     onClick={() =>
-                      apiFetch(`/api/glossary/item/${t.id}`, { method: "DELETE" }).then(loadGlossary)
+                      apiFetch(`/api/glossary/item/${t.id}`, { method: "DELETE" }).then(
+                        async () => {
+                          await loadGlossary();
+                          await loadHistory();
+                        }
+                      )
                     }
                   >
                     <Trash2 size={13} />

@@ -44,6 +44,7 @@ npm --prefix frontend run dev                # Vite dev server, proxies /api to 
 - `backend/app/epub/classify.py` — Phase A: `normalize_source`, `text_hash`, `position_bucket`, `detect_repetition`, `classify_block` (block class + confidence + suppression verdict). Deterministic only; no LLM.
 - `backend/app/epub/cleanup.py` — review queue (`review_items` grouped by text hash), `set_decision`, `reclassify`, `summary` (3% suppression warning), `log_summary` called after ingest.
 - `backend/app/priority.py` — priority ranges: raises `paragraphs.priority_rank` for pending rows; the worker picks `ORDER BY priority_rank DESC, chapter_id, para_index`. Ranks increase per book, so the newest request wins.
+- `backend/app/glossary_revisions.py` — Phase B/D: `books.glossary_rev`, per-term `rev`, audit in `glossary_revisions`, `plan_revision` (cosmetic vs semantic + affected paragraphs), `apply_revision` (deterministic renames + `stale` flags), `normalize_style`/`style_instructions` for the per-book style sheet. Outgoing text is saved in `paragraph_revisions` before a revision replaces it.
 - `backend/app/logging_setup.py` — rotating file log at `data/logs/app.log`.
 - `frontend/src/App.tsx` — 5-tab SPA (Library/Monitor/Glossary/Cleanup/Reader), no router; hand-written CSS variables in `src/index.css`. Backend response fields must be mirrored in `src/api/client.ts`.
 - `scripts/benchmark.py` / `scripts/trim_epub.py` — isolated real-model test harness; `--fresh` deletes the scratch DB, omit it to resume.

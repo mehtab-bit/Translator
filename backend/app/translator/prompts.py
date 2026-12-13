@@ -81,6 +81,7 @@ def build_translation_messages(
     prev_context: list[dict[str, str]],
     rolling_summary: str,
     chapter_title_src: str | None = None,
+    style_sheet: str | None = None,
 ) -> tuple[str, str]:
     system_prompt = _genre_system_prompt(genre_preset, honorifics_mode)
 
@@ -92,6 +93,9 @@ def build_translation_messages(
     if rolling_summary.strip():
         sections.append(f"Story Context So Far:\n{rolling_summary.strip()}")
 
+    if style_sheet:
+        sections.append(style_sheet)
+
     if matched_glossary:
         g_lines = []
         for g in matched_glossary:
@@ -101,6 +105,10 @@ def build_translation_messages(
                 meta.append(g["category"])
             if g.get("gender_pronoun"):
                 meta.append(g["gender_pronoun"])
+            if g.get("speech_style"):
+                meta.append(f"speech: {g['speech_style']}")
+            if g.get("relationships"):
+                meta.append(f"relationships: {g['relationships']}")
             if g.get("notes"):
                 meta.append(g["notes"])
             if meta:

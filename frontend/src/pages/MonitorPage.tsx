@@ -178,6 +178,14 @@ export const MonitorPage: React.FC<Props> = ({
                 Failed: {activeBook.error_count}
               </span>
             )}
+            {activeBook && activeBook.stale_count > 0 && (
+              <span
+                className="pill"
+                title="Paragraphs queued for re-translation after a glossary change; they run after normal work"
+              >
+                Stale: {activeBook.stale_count}
+              </span>
+            )}
             {gpu.available && (
               <span className="pill">
                 VRAM: {gpu.vram_used_mb} / {gpu.vram_total_mb} MB · {gpu.temp_c}°C
